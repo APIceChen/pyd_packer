@@ -17,6 +17,13 @@
 python standalone_packager/main.py
 ```
 
+默认排除策略：
+- 默认按通用迁移交付场景排除无关目录和缓存内容
+- 包括 `.git/`、`.venv/`、`__pycache__/`、`exec_logs/`、`.xxlcode/`、`build/`、`dist/`、`node_modules/`、`migrations/`、`alembic/`、`tests/`、`scripts/`、`examples/`、`docs/` 等
+- 会自动读取目标项目自己的 `.gitignore`，并合并到排除规则中
+- 对模块名不合法的 `.py` 文件会自动跳过，并在构建摘要中提示
+- 界面中可继续手动补充排除规则
+
 依赖：
 - Python 3.12+
 - setuptools
@@ -31,6 +38,8 @@ python standalone_packager/main.py
 - 解释器池：优先展示 uv 已安装解释器，同时保留系统发现解释器
 - 手动指定解释器：用于未被 uv 管理的 Python 环境
 - 目录模式默认复制非 `.py` 资源文件，适合真实项目发布
+- 可配置排除规则，默认跳过迁移后无关目录与缓存文件
+- 打包过程中显示处理状态与总耗时
 - 打包前清空输出目录：适合避免旧产物干扰
 - 保留中间构建产物：用于排查 Cython/编译器问题
 - 同时复制 `.py` 源文件：用于混合发布场景

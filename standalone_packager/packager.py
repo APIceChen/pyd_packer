@@ -1,17 +1,42 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import shutil
 import subprocess
 import sys
 import tempfile
 import textwrap
+import tomllib
 from typing import Callable
 
 
 REQUIRED_BUILD_PACKAGES = ('setuptools', 'Cython')
 BUILD_ENV_ROOT = Path.home() / '.standalone_packager' / 'build_envs'
+DEFAULT_EXCLUDE_PATTERNS = (
+    '.git/**',
+    '.venv/**',
+    'venv/**',
+    'env/**',
+    '__pycache__/**',
+    '.mypy_cache/**',
+    '.pytest_cache/**',
+    '.ruff_cache/**',
+    '.xxlcode/**',
+    'exec_logs/**',
+    'build/**',
+    'dist/**',
+    '.packager_build/**',
+    'node_modules/**',
+    'migrations/**',
+    'alembic/**',
+    'tests/**',
+    'scripts/**',
+    'examples/**',
+    'docs/**',
+    '*.pyc',
+    '*.pyo',
+)
 
 
 @dataclass(slots=True)
@@ -49,6 +74,7 @@ class BuildRequest:
     include_py_sources: bool = False
     include_non_py_files: bool = True
     clean_output_dir: bool = False
+    exclude_patterns: tuple[str, ...] = DEFAULT_EXCLUDE_PATTERNS
 
 
 @dataclass(slots=True)
@@ -56,6 +82,9 @@ class BuildResult:
     success: bool
     message: str
     built_files: list[Path]
+    skipped_files: list[Path]
+    warning_messages: list[str]
+    error_messages: list[str]
 
 
 @dataclass(slots=True)
@@ -64,6 +93,7 @@ class BuildOptions:
     include_py_sources: bool = False
     include_non_py_files: bool = True
     clean_output_dir: bool = False
+    exclude_patterns: tuple[str, ...] = DEFAULT_EXCLUDE_PATTERNS
 
 
 LogCallback = Callable[[str, str], None]
@@ -74,7 +104,11 @@ class PackagerError(RuntimeError):
 
 
 class PydPackager:
+    def __init__(self) -> None:
+        self._skipped_files: list[Path] = []
+
     def build(self, request: BuildRequest, log: LogCallback | None = None) -> BuildResult:
+        self._skipped_files = []
         source_path = request.source_path.resolve()
         output_dir = request.output_dir.resolve()
         python_executable = request.python_executable.resolve()
@@ -88,57 +122,87 @@ class PydPackager:
             shutil.rmtree(output_dir, ignore_errors=True)
         output_dir.mkdir(parents=True, exist_ok=True)
 
-        module_specs = self._collect_module_specs(source_path)
+        module_specs = self._collect_module_specs(source_path, request.exclude_patterns)
         if not module_specs:
             raise PackagerError('未找到可打包的 .py 文件')
 
+        warning_messages: list[str] = []
+        error_messages: list[str] = []
         if log:
             log('info', f'共发现 {len(module_specs)} 个待打包模块')
+            if self._skipped_files:
+                warning_messages.append(f'已跳过 {len(self._skipped_files)} 个非法模块文件')
+                log('info', f'已跳过 {len(self._skipped_files)} 个非法模块文件')
+            if request.include_non_py_files and source_path.is_dir():
+                resource_count = self._count_non_python_files(source_path, request.exclude_patterns)
+                log('info', f'共发现 {resource_count} 个资源文件待复制')
 
         with tempfile.TemporaryDirectory(prefix='standalone_packager_') as tmp_dir:
             tmp_root = Path(tmp_dir)
             setup_path = tmp_root / 'build_pyd.py'
             self._write_setup_script(setup_path, module_specs, output_dir, request.keep_build_artifacts)
-            result = subprocess.run(
+            process = subprocess.Popen(
                 [str(python_executable), str(setup_path)],
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
                 encoding='utf-8',
                 errors='replace',
+                bufsize=1,
             )
-            stdout = result.stdout.strip()
-            stderr = result.stderr.strip()
-            if stdout and log:
-                for line in self._format_build_output(stdout):
-                    log('info', line)
-            if stderr and log:
-                for line in self._format_build_output(stderr):
-                    log('error' if result.returncode != 0 else 'info', line)
-            if result.returncode != 0:
-                message = '\n'.join(part for part in [stdout, stderr] if part)
-                raise PackagerError(message or '打包失败')
+            collected_lines: list[str] = []
+            assert process.stdout is not None
+            for raw_line in process.stdout:
+                collected_lines.append(raw_line)
+                if log:
+                    for line in self._format_build_output(raw_line):
+                        log('info', line)
+            process.wait()
+            output = ''.join(collected_lines).strip()
+            error_messages.extend(self._format_build_output(output))
+            if process.returncode != 0:
+                raise PackagerError(output or '打包失败')
 
         if request.include_py_sources:
-            self._copy_python_sources(source_path, output_dir)
+            self._copy_python_sources(source_path, output_dir, request.exclude_patterns)
         else:
-            copy_python_package_markers(source_path, output_dir)
+            copy_python_package_markers(source_path, output_dir, request.exclude_patterns)
 
         if request.include_non_py_files:
-            self._copy_non_python_files(source_path, output_dir)
+            self._copy_non_python_files(source_path, output_dir, request.exclude_patterns)
 
         built_files = self._collect_built_files(output_dir, source_path, request.include_py_sources, request.include_non_py_files)
-        return BuildResult(True, f'打包完成，共生成 {len(built_files)} 个文件', built_files)
+        return BuildResult(
+            success=True,
+            message=f'打包完成，共生成 {len(built_files)} 个文件',
+            built_files=built_files,
+            skipped_files=list(self._skipped_files),
+            warning_messages=warning_messages,
+            error_messages=error_messages,
+        )
 
-    def _collect_module_specs(self, source_path: Path) -> list[tuple[str, str]]:
+    def _collect_module_specs(self, source_path: Path, exclude_patterns: tuple[str, ...]) -> list[tuple[str, str]]:
         if source_path.is_file():
             if source_path.suffix.lower() != '.py':
                 raise PackagerError('单文件模式仅支持 .py 文件')
+            if not source_path.stem.isidentifier():
+                raise PackagerError(f'非法模块文件名，无法打包: {source_path.name}')
             return [(source_path.stem, source_path.as_posix())]
 
         root_parent = source_path.parent
+        source_has_init = (source_path / '__init__.py').exists()
         specs: list[tuple[str, str]] = []
         for file_path in sorted(source_path.rglob('*.py')):
-            relative = file_path.relative_to(root_parent)
-            module_name = '.'.join(relative.with_suffix('').parts)
+            if self._is_excluded(file_path, source_path, exclude_patterns):
+                continue
+            if source_has_init:
+                relative = file_path.relative_to(root_parent)
+            else:
+                relative = file_path.relative_to(source_path)
+            module_parts = relative.with_suffix('').parts
+            if not all(part.isidentifier() for part in module_parts):
+                self._skipped_files.append(file_path)
+                continue
+            module_name = '.'.join(module_parts)
             specs.append((module_name, file_path.as_posix()))
         return specs
 
@@ -174,38 +238,65 @@ class PydPackager:
         ).strip()
         setup_path.write_text(script, encoding='utf-8')
 
-    def _copy_python_sources(self, source_path: Path, output_dir: Path) -> None:
+    def _copy_python_sources(self, source_path: Path, output_dir: Path, exclude_patterns: tuple[str, ...]) -> None:
         source_path = source_path.resolve()
         output_dir = output_dir.resolve()
         if source_path.is_file():
             shutil.copy2(source_path, output_dir / source_path.name)
             return
-        root_parent = source_path.parent
+        source_has_init = (source_path / '__init__.py').exists()
+        root_base = source_path.parent if source_has_init else source_path
         for py_file in source_path.rglob('*.py'):
-            relative = py_file.relative_to(root_parent)
+            if self._is_excluded(py_file, source_path, exclude_patterns):
+                continue
+            relative = py_file.relative_to(root_base)
             target = output_dir / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(py_file, target)
 
-    def _copy_non_python_files(self, source_path: Path, output_dir: Path) -> None:
+    def _copy_non_python_files(self, source_path: Path, output_dir: Path, exclude_patterns: tuple[str, ...]) -> None:
         source_path = source_path.resolve()
         output_dir = output_dir.resolve()
         if source_path.is_file():
             return
-        root_parent = source_path.parent
-        excluded_names = {'.git', '.venv', 'venv', 'env', '__pycache__', '.mypy_cache', '.pytest_cache', '.ruff_cache'}
+        source_has_init = (source_path / '__init__.py').exists()
+        root_base = source_path.parent if source_has_init else source_path
         excluded_suffixes = {'.py', '.pyc', '.pyo', '.pyd', '.so', '.dll', '.obj', '.exp', '.lib'}
+        copied_count = 0
         for file_path in source_path.rglob('*'):
             if not file_path.is_file():
                 continue
-            if any(part in excluded_names for part in file_path.parts):
+            if self._is_excluded(file_path, source_path, exclude_patterns):
                 continue
             if file_path.suffix.lower() in excluded_suffixes:
                 continue
-            relative = file_path.relative_to(root_parent)
+            relative = file_path.relative_to(root_base)
             target = output_dir / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(file_path, target)
+            copied_count += 1
+
+    def _count_non_python_files(self, source_path: Path, exclude_patterns: tuple[str, ...]) -> int:
+        if source_path.is_file():
+            return 0
+        excluded_suffixes = {'.py', '.pyc', '.pyo', '.pyd', '.so', '.dll', '.obj', '.exp', '.lib'}
+        count = 0
+        for file_path in source_path.rglob('*'):
+            if not file_path.is_file():
+                continue
+            if self._is_excluded(file_path, source_path, exclude_patterns):
+                continue
+            if file_path.suffix.lower() in excluded_suffixes:
+                continue
+            count += 1
+        return count
+
+    def _is_excluded(self, file_path: Path, source_root: Path, exclude_patterns: tuple[str, ...]) -> bool:
+        try:
+            relative = file_path.resolve().relative_to(source_root.resolve())
+        except ValueError:
+            return False
+        return _matches_exclude_patterns(relative, exclude_patterns)
 
     def _format_build_output(self, output: str) -> list[str]:
         lines: list[str] = []
@@ -218,7 +309,18 @@ class PydPackager:
             normalized = self._normalize_build_line(line)
             if normalized:
                 lines.append(normalized)
-        return lines
+        return self._deduplicate_summary_lines(lines)
+
+    def _deduplicate_summary_lines(self, lines: list[str]) -> list[str]:
+        result: list[str] = []
+        seen: set[str] = set()
+        for line in lines:
+            key = line.strip()
+            if key in seen:
+                continue
+            seen.add(key)
+            result.append(line)
+        return result
 
     def _looks_like_mojibake(self, text: str) -> bool:
         bad_markers = ('���', '����', '\ufffd')
@@ -241,6 +343,8 @@ class PydPackager:
             return '调用 MSVC 编译器编译 C 源码'
         if 'link.exe' in line:
             return '调用链接器生成 pyd 文件'
+        if line.startswith('error: '):
+            return f'错误: {line[7:]}'
         return line
 
     def _collect_built_files(self, output_dir: Path, source_path: Path, include_py_sources: bool, include_non_py_files: bool) -> list[Path]:
@@ -257,6 +361,33 @@ class PydPackager:
                 )
             )
         return built_files
+
+
+def load_project_exclude_patterns(project_root: str | Path, base_patterns: tuple[str, ...] = DEFAULT_EXCLUDE_PATTERNS) -> tuple[str, ...]:
+    root = Path(project_root).resolve()
+    if root.is_file():
+        root = root.parent
+
+    patterns: list[str] = list(base_patterns)
+    gitignore_path = root / '.gitignore'
+    if gitignore_path.exists():
+        for raw_line in gitignore_path.read_text(encoding='utf-8', errors='replace').splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith('#'):
+                continue
+            is_negation = line.startswith('!')
+            normalized = line[1:] if is_negation else line
+            normalized = normalized.replace('\\', '/')
+            if normalized.startswith('./'):
+                normalized = normalized[2:]
+            if normalized.endswith('/'):
+                normalized += '**'
+            if not normalized:
+                continue
+            final_pattern = f'!{normalized}' if is_negation else normalized
+            if final_pattern not in patterns:
+                patterns.append(final_pattern)
+    return tuple(patterns)
 
 
 def check_build_dependencies(python_executable: str | Path, required_packages: tuple[str, ...] = REQUIRED_BUILD_PACKAGES) -> DependencyCheckResult:
@@ -432,17 +563,45 @@ def _extract_version_from_label(label: str) -> str:
     return label
 
 
-def copy_python_package_markers(source_path: Path, output_dir: Path) -> None:
+def copy_python_package_markers(source_path: Path, output_dir: Path, exclude_patterns: tuple[str, ...] = DEFAULT_EXCLUDE_PATTERNS) -> None:
     source_path = source_path.resolve()
     output_dir = output_dir.resolve()
     if source_path.is_file():
         return
-    root_parent = source_path.parent
+    source_has_init = (source_path / '__init__.py').exists()
+    root_base = source_path.parent if source_has_init else source_path
     for init_file in source_path.rglob('__init__.py'):
-        relative = init_file.relative_to(root_parent)
+        relative_to_source = init_file.relative_to(source_path)
+        if _matches_exclude_patterns(relative_to_source, exclude_patterns):
+            continue
+        relative = init_file.relative_to(root_base)
         target = output_dir / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(init_file, target)
+
+
+def _matches_exclude_patterns(relative_path: Path, exclude_patterns: tuple[str, ...]) -> bool:
+    relative_posix = PurePosixPath(relative_path.as_posix())
+    matched = False
+    for pattern in exclude_patterns:
+        normalized = pattern.replace('\\', '/').strip()
+        if not normalized:
+            continue
+        is_negation = normalized.startswith('!')
+        if is_negation:
+            normalized = normalized[1:]
+            if not normalized:
+                continue
+        current_match = False
+        if relative_posix.match(normalized):
+            current_match = True
+        elif normalized.endswith('/**'):
+            base = normalized[:-3].rstrip('/')
+            if base and (relative_posix == PurePosixPath(base) or str(relative_posix).startswith(base + '/')):
+                current_match = True
+        if current_match:
+            matched = not is_negation
+    return matched
 
 
 def build_pyd(source_path: str, output_dir: str, python_executable: str | None = None, options: BuildOptions | None = None, log: LogCallback | None = None) -> BuildResult:
@@ -455,5 +614,6 @@ def build_pyd(source_path: str, output_dir: str, python_executable: str | None =
         include_py_sources=options.include_py_sources,
         include_non_py_files=options.include_non_py_files,
         clean_output_dir=options.clean_output_dir,
+        exclude_patterns=options.exclude_patterns,
     )
     return PydPackager().build(request, log=log)

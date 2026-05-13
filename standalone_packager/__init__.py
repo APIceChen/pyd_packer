@@ -5,6 +5,7 @@ from standalone_packager.packager import (
     BuildOptions,
     BuildRequest,
     BuildResult,
+    DEFAULT_EXCLUDE_PATTERNS,
     DependencyCheckResult,
     PackagerError,
     PythonInterpreterInfo,
@@ -15,6 +16,7 @@ from standalone_packager.packager import (
     discover_uv_python_interpreters,
     ensure_build_environment_with_uv,
     install_build_dependencies_with_uv,
+    load_project_exclude_patterns,
 )
 
 __all__ = [
@@ -24,6 +26,7 @@ __all__ = [
     'BuildOptions',
     'BuildRequest',
     'BuildResult',
+    'DEFAULT_EXCLUDE_PATTERNS',
     'DependencyCheckResult',
     'PackagerError',
     'PythonInterpreterInfo',
@@ -34,4 +37,5 @@ __all__ = [
     'discover_uv_python_interpreters',
     'ensure_build_environment_with_uv',
     'install_build_dependencies_with_uv',
+    'load_project_exclude_patterns',
 ]
