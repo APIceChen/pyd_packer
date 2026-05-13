@@ -1,0 +1,29 @@
+[project]
+name = "pyd-packer"
+version = "0.1.0"
+description = "最小可用的 pyd 打包程序"
+readme = "standalone_packager/README.md"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+  "setuptools>=69",
+  "PySide6>=6.7",
+  "requests>=2.34.0",
+  "cython>=3.1.4",
+]
+
+[project.scripts]
+standalone-packager = "standalone_packager:run_app"
+
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[[tool.uv.index]]
+url = "https://mirrors.aliyun.com/pypi/simple/"
+default = true
+
+[tool.setuptools]
+packages = ["standalone_packager"]
+
+[tool.uv]
+dev-dependencies = []

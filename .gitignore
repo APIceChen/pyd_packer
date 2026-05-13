@@ -1,0 +1,45 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.so
+*.dll
+*.obj
+*.exp
+*.lib
+*.egg-info/
+build/
+dist/
+.packager_build/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# uv
+.uv/
+
+# Tool caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# IDE
+.vscode/
+.idea/
+.xxlcode/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Project outputs
+*.log
+output/
+exec_logs/
+packager_test_cases/dist_*/
+case1_single_stdlib.cp313-win_amd64.pyd
+tmp_check_build_env.py
+tmp_check_interpreters.py

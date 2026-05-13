@@ -1,0 +1,426 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import textwrap
+from typing import Callable
+
+
+REQUIRED_BUILD_PACKAGES = ('setuptools', 'Cython')
+BUILD_ENV_ROOT = Path.home() / '.standalone_packager' / 'build_envs'
+
+
+@dataclass(slots=True)
+class PythonInterpreterInfo:
+    label: str
+    executable: Path
+    source: str
+    version: str
+
+
+@dataclass(slots=True)
+class DependencyCheckResult:
+    executable: Path
+    missing_packages: list[str]
+    available_packages: list[str]
+    raw_output: str
+    is_uv_managed: bool = False
+    managed_base_executable: Path | None = None
+
+
+@dataclass(slots=True)
+class BuildEnvironmentInfo:
+    base_executable: Path
+    environment_dir: Path
+    python_executable: Path
+    created: bool
+
+
+@dataclass(slots=True)
+class BuildRequest:
+    source_path: Path
+    output_dir: Path
+    python_executable: Path
+    keep_build_artifacts: bool = False
+    include_py_sources: bool = False
+    clean_output_dir: bool = False
+
+
+@dataclass(slots=True)
+class BuildResult:
+    success: bool
+    message: str
+    built_files: list[Path]
+
+
+@dataclass(slots=True)
+class BuildOptions:
+    keep_build_artifacts: bool = False
+    include_py_sources: bool = False
+    clean_output_dir: bool = False
+
+
+LogCallback = Callable[[str, str], None]
+
+
+class PackagerError(RuntimeError):
+    pass
+
+
+class PydPackager:
+    def build(self, request: BuildRequest, log: LogCallback | None = None) -> BuildResult:
+        source_path = request.source_path.resolve()
+        output_dir = request.output_dir.resolve()
+        python_executable = request.python_executable.resolve()
+
+        if not python_executable.exists():
+            raise PackagerError(f'Python 不存在: {python_executable}')
+        if not source_path.exists():
+            raise PackagerError(f'源路径不存在: {source_path}')
+
+        if request.clean_output_dir and output_dir.exists():
+            shutil.rmtree(output_dir, ignore_errors=True)
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        module_specs = self._collect_module_specs(source_path)
+        if not module_specs:
+            raise PackagerError('未找到可打包的 .py 文件')
+
+        if log:
+            log('info', f'共发现 {len(module_specs)} 个待打包模块')
+
+        with tempfile.TemporaryDirectory(prefix='standalone_packager_') as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            setup_path = tmp_root / 'build_pyd.py'
+            self._write_setup_script(setup_path, module_specs, output_dir, request.keep_build_artifacts)
+            result = subprocess.run(
+                [str(python_executable), str(setup_path)],
+                capture_output=True,
+                encoding='utf-8',
+                errors='replace',
+            )
+            stdout = result.stdout.strip()
+            stderr = result.stderr.strip()
+            if stdout and log:
+                for line in self._format_build_output(stdout):
+                    log('info', line)
+            if stderr and log:
+                for line in self._format_build_output(stderr):
+                    log('error' if result.returncode != 0 else 'info', line)
+            if result.returncode != 0:
+                message = '\n'.join(part for part in [stdout, stderr] if part)
+                raise PackagerError(message or '打包失败')
+
+        if request.include_py_sources:
+            self._copy_python_sources(source_path, output_dir)
+        else:
+            copy_python_package_markers(source_path, output_dir)
+
+        built_files = self._collect_built_files(output_dir, source_path, request.include_py_sources)
+        return BuildResult(True, f'打包完成，共生成 {len(built_files)} 个文件', built_files)
+
+    def _collect_module_specs(self, source_path: Path) -> list[tuple[str, str]]:
+        if source_path.is_file():
+            if source_path.suffix.lower() != '.py':
+                raise PackagerError('单文件模式仅支持 .py 文件')
+            return [(source_path.stem, source_path.as_posix())]
+
+        root_parent = source_path.parent
+        specs: list[tuple[str, str]] = []
+        for file_path in sorted(source_path.rglob('*.py')):
+            relative = file_path.relative_to(root_parent)
+            module_name = '.'.join(relative.with_suffix('').parts)
+            specs.append((module_name, file_path.as_posix()))
+        return specs
+
+    def _write_setup_script(self, setup_path: Path, module_specs: list[tuple[str, str]], output_dir: Path, keep_build_artifacts: bool) -> None:
+        script = textwrap.dedent(
+            f'''
+            from pathlib import Path
+            from setuptools import Extension, setup
+            from Cython.Build import cythonize
+            import shutil
+
+            module_specs = {module_specs!r}
+            output_dir = Path(r"{str(output_dir)}")
+            build_temp = output_dir / '.packager_build'
+            keep_build_artifacts = {keep_build_artifacts!r}
+
+            extensions = [Extension(module_name, [source_path]) for module_name, source_path in module_specs]
+            generated_c_files = [Path(source_path).with_suffix('.c') for _, source_path in module_specs]
+            setup(
+                script_args=['build_ext', '--build-lib', str(output_dir), '--build-temp', str(build_temp)],
+                ext_modules=cythonize(extensions, compiler_directives={{'language_level': '3'}}, quiet=True),
+                packages=[],
+                py_modules=[],
+            )
+
+            if not keep_build_artifacts and build_temp.exists():
+                shutil.rmtree(build_temp, ignore_errors=True)
+            if not keep_build_artifacts:
+                for item in generated_c_files:
+                    if item.exists():
+                        item.unlink()
+            '''
+        ).strip()
+        setup_path.write_text(script, encoding='utf-8')
+
+    def _copy_python_sources(self, source_path: Path, output_dir: Path) -> None:
+        source_path = source_path.resolve()
+        output_dir = output_dir.resolve()
+        if source_path.is_file():
+            shutil.copy2(source_path, output_dir / source_path.name)
+            return
+        root_parent = source_path.parent
+        for py_file in source_path.rglob('*.py'):
+            relative = py_file.relative_to(root_parent)
+            target = output_dir / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(py_file, target)
+
+    def _format_build_output(self, output: str) -> list[str]:
+        lines: list[str] = []
+        for raw_line in output.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if self._looks_like_mojibake(line):
+                continue
+            normalized = self._normalize_build_line(line)
+            if normalized:
+                lines.append(normalized)
+        return lines
+
+    def _looks_like_mojibake(self, text: str) -> bool:
+        bad_markers = ('���', '����', '\ufffd')
+        return any(marker in text for marker in bad_markers)
+
+    def _normalize_build_line(self, line: str) -> str:
+        if line == 'running build_ext':
+            return '开始执行 build_ext'
+        if line.startswith('building ') and line.endswith(' extension'):
+            return f'正在编译扩展: {line[9:-10]}'
+        if line.startswith('creating '):
+            return f'创建目录: {line[9:]}'
+        if line.startswith('copying '):
+            return f'复制文件: {line[8:]}'
+        if line.startswith('warning: '):
+            return f'警告: {line[9:]}'
+        if line.endswith('.c') or line.endswith('.cpp'):
+            return f'编译源码: {line}'
+        if 'cl.exe' in line:
+            return '调用 MSVC 编译器编译 C 源码'
+        if 'link.exe' in line:
+            return '调用链接器生成 pyd 文件'
+        return line
+
+    def _collect_built_files(self, output_dir: Path, source_path: Path, include_py_sources: bool) -> list[Path]:
+        built_files = sorted(path for path in output_dir.rglob('*.pyd'))
+        if source_path.is_dir():
+            built_files.extend(sorted(path for path in output_dir.rglob('__init__.py')))
+        if include_py_sources:
+            built_files.extend(sorted(path for path in output_dir.rglob('*.py')))
+        return built_files
+
+
+def check_build_dependencies(python_executable: str | Path, required_packages: tuple[str, ...] = REQUIRED_BUILD_PACKAGES) -> DependencyCheckResult:
+    python_path = Path(python_executable).resolve()
+    script = textwrap.dedent(
+        f'''
+        import importlib.util
+        import os
+        from pathlib import Path
+
+        required = {required_packages!r}
+        missing = []
+        available = []
+        for name in required:
+            if importlib.util.find_spec(name) is None:
+                missing.append(name)
+            else:
+                available.append(name)
+
+        exe = Path(os.path.realpath(__import__('sys').executable)).resolve()
+        is_uv_managed = 'AppData\\\\Roaming\\\\uv\\\\python' in str(exe)
+        print('AVAILABLE=' + ','.join(available))
+        print('MISSING=' + ','.join(missing))
+        print('IS_UV_MANAGED=' + ('1' if is_uv_managed else '0'))
+        print('EXECUTABLE=' + str(exe))
+        '''
+    ).strip()
+    result = subprocess.run(
+        [str(python_path), '-c', script],
+        capture_output=True,
+        encoding='utf-8',
+        errors='replace',
+    )
+    output = '\n'.join(part for part in [result.stdout.strip(), result.stderr.strip()] if part)
+    if result.returncode != 0:
+        raise PackagerError(output or f'依赖检查失败: {python_path}')
+
+    available_packages: list[str] = []
+    missing_packages: list[str] = []
+    is_uv_managed = False
+    managed_executable: Path | None = None
+    for line in result.stdout.splitlines():
+        if line.startswith('AVAILABLE='):
+            value = line.removeprefix('AVAILABLE=')
+            available_packages = [item for item in value.split(',') if item]
+        elif line.startswith('MISSING='):
+            value = line.removeprefix('MISSING=')
+            missing_packages = [item for item in value.split(',') if item]
+        elif line.startswith('IS_UV_MANAGED='):
+            is_uv_managed = line.removeprefix('IS_UV_MANAGED=') == '1'
+        elif line.startswith('EXECUTABLE='):
+            managed_executable = Path(line.removeprefix('EXECUTABLE='))
+    return DependencyCheckResult(
+        executable=python_path,
+        missing_packages=missing_packages,
+        available_packages=available_packages,
+        raw_output=output,
+        is_uv_managed=is_uv_managed,
+        managed_base_executable=managed_executable,
+    )
+
+
+def _build_env_name_for_python(base_python: Path) -> str:
+    safe = str(base_python.resolve()).replace(':', '').replace('\\', '_').replace('/', '_')
+    return safe.lower()
+
+
+def ensure_build_environment_with_uv(base_python_executable: str | Path, packages: tuple[str, ...] = REQUIRED_BUILD_PACKAGES) -> BuildEnvironmentInfo:
+    base_python = Path(base_python_executable).resolve()
+    env_dir = BUILD_ENV_ROOT / _build_env_name_for_python(base_python)
+    python_exe = env_dir / 'Scripts' / 'python.exe'
+    created = False
+
+    try:
+        BUILD_ENV_ROOT.mkdir(parents=True, exist_ok=True)
+        if not python_exe.exists():
+            result = subprocess.run(
+                ['uv', 'venv', str(env_dir), '--python', str(base_python)],
+                capture_output=True,
+                encoding='utf-8',
+                errors='replace',
+            )
+            output = '\n'.join(part for part in [result.stdout.strip(), result.stderr.strip()] if part)
+            if result.returncode != 0:
+                raise PackagerError(output or f'创建构建环境失败: {env_dir}')
+            created = True
+
+        install_result = subprocess.run(
+            ['uv', 'pip', 'install', '--python', str(python_exe), *packages],
+            capture_output=True,
+            encoding='utf-8',
+            errors='replace',
+        )
+    except FileNotFoundError as exc:
+        raise PackagerError('未找到 uv，请先安装 uv 后再创建构建环境') from exc
+
+    install_output = '\n'.join(part for part in [install_result.stdout.strip(), install_result.stderr.strip()] if part)
+    if install_result.returncode != 0:
+        raise PackagerError(install_output or f'安装构建依赖失败: {python_exe}')
+
+    return BuildEnvironmentInfo(
+        base_executable=base_python,
+        environment_dir=env_dir,
+        python_executable=python_exe,
+        created=created,
+    )
+
+
+def install_build_dependencies_with_uv(python_executable: str | Path, packages: tuple[str, ...] = REQUIRED_BUILD_PACKAGES) -> str:
+    python_path = Path(python_executable).resolve()
+    dependency_result = check_build_dependencies(python_path, packages)
+    if dependency_result.is_uv_managed:
+        env_info = ensure_build_environment_with_uv(python_path, packages)
+        return f'已为 uv 解释器创建/复用构建环境: {env_info.environment_dir}\n实际构建解释器: {env_info.python_executable}'
+    try:
+        result = subprocess.run(
+            ['uv', 'pip', 'install', '--python', str(python_path), *packages],
+            capture_output=True,
+            encoding='utf-8',
+            errors='replace',
+        )
+    except FileNotFoundError as exc:
+        raise PackagerError('未找到 uv，请先安装 uv 后再自动补齐解释器依赖') from exc
+
+    output = '\n'.join(part for part in [result.stdout.strip(), result.stderr.strip()] if part)
+    if result.returncode != 0:
+        raise PackagerError(output or f'安装依赖失败: {python_path}')
+    return output or f'已为 {python_path} 安装依赖: {", ".join(packages)}'
+
+
+def discover_uv_python_interpreters() -> list[PythonInterpreterInfo]:
+    try:
+        result = subprocess.run(
+            ['uv', 'python', 'list'],
+            capture_output=True,
+            encoding='utf-8',
+            errors='replace',
+        )
+    except FileNotFoundError as exc:
+        raise PackagerError('未找到 uv，请先安装 uv 后再使用解释器自动发现功能') from exc
+
+    if result.returncode != 0:
+        message = '\n'.join(part for part in [result.stdout.strip(), result.stderr.strip()] if part)
+        raise PackagerError(message or 'uv python list 执行失败')
+
+    interpreters: list[PythonInterpreterInfo] = []
+    seen_paths: set[str] = set()
+    for raw_line in result.stdout.splitlines():
+        line = raw_line.strip()
+        if not line or '<download available>' in line:
+            continue
+        parts = line.rsplit(None, 1)
+        if len(parts) != 2:
+            continue
+        label, executable = parts
+        executable_path = Path(executable)
+        normalized = str(executable_path).lower()
+        if normalized in seen_paths or not executable_path.exists():
+            continue
+        seen_paths.add(normalized)
+        version = _extract_version_from_label(label)
+        source = 'uv' if 'AppData\\Roaming\\uv\\python' in str(executable_path) else 'system'
+        interpreters.append(PythonInterpreterInfo(label=label, executable=executable_path, source=source, version=version))
+    return interpreters
+
+
+def _extract_version_from_label(label: str) -> str:
+    prefixes = ('cpython-', 'pypy-', 'graalpy-')
+    for prefix in prefixes:
+        if label.startswith(prefix):
+            version = label[len(prefix):].split('-', 1)[0]
+            return version.replace('+freethreaded', ' ft')
+    return label
+
+
+def copy_python_package_markers(source_path: Path, output_dir: Path) -> None:
+    source_path = source_path.resolve()
+    output_dir = output_dir.resolve()
+    if source_path.is_file():
+        return
+    root_parent = source_path.parent
+    for init_file in source_path.rglob('__init__.py'):
+        relative = init_file.relative_to(root_parent)
+        target = output_dir / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(init_file, target)
+
+
+def build_pyd(source_path: str, output_dir: str, python_executable: str | None = None, options: BuildOptions | None = None, log: LogCallback | None = None) -> BuildResult:
+    options = options or BuildOptions()
+    request = BuildRequest(
+        source_path=Path(source_path),
+        output_dir=Path(output_dir),
+        python_executable=Path(python_executable or sys.executable),
+        keep_build_artifacts=options.keep_build_artifacts,
+        include_py_sources=options.include_py_sources,
+        clean_output_dir=options.clean_output_dir,
+    )
+    return PydPackager().build(request, log=log)
