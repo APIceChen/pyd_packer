@@ -1,0 +1,6 @@
+{
+  "app_name": "nested_project_demo",
+  "version": "1.0.0",
+  "entry": "main.py",
+  "environment": "test"
+}

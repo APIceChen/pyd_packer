@@ -1,0 +1,4 @@
+feature_flags:
+  enable_preview: true
+  enable_metrics: true
+  enable_text_assets: true

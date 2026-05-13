@@ -47,6 +47,7 @@ class BuildRequest:
     python_executable: Path
     keep_build_artifacts: bool = False
     include_py_sources: bool = False
+    include_non_py_files: bool = True
     clean_output_dir: bool = False
 
 
@@ -61,6 +62,7 @@ class BuildResult:
 class BuildOptions:
     keep_build_artifacts: bool = False
     include_py_sources: bool = False
+    include_non_py_files: bool = True
     clean_output_dir: bool = False
 
 
@@ -120,7 +122,10 @@ class PydPackager:
         else:
             copy_python_package_markers(source_path, output_dir)
 
-        built_files = self._collect_built_files(output_dir, source_path, request.include_py_sources)
+        if request.include_non_py_files:
+            self._copy_non_python_files(source_path, output_dir)
+
+        built_files = self._collect_built_files(output_dir, source_path, request.include_py_sources, request.include_non_py_files)
         return BuildResult(True, f'打包完成，共生成 {len(built_files)} 个文件', built_files)
 
     def _collect_module_specs(self, source_path: Path) -> list[tuple[str, str]]:
@@ -182,6 +187,26 @@ class PydPackager:
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(py_file, target)
 
+    def _copy_non_python_files(self, source_path: Path, output_dir: Path) -> None:
+        source_path = source_path.resolve()
+        output_dir = output_dir.resolve()
+        if source_path.is_file():
+            return
+        root_parent = source_path.parent
+        excluded_names = {'.git', '.venv', 'venv', 'env', '__pycache__', '.mypy_cache', '.pytest_cache', '.ruff_cache'}
+        excluded_suffixes = {'.py', '.pyc', '.pyo', '.pyd', '.so', '.dll', '.obj', '.exp', '.lib'}
+        for file_path in source_path.rglob('*'):
+            if not file_path.is_file():
+                continue
+            if any(part in excluded_names for part in file_path.parts):
+                continue
+            if file_path.suffix.lower() in excluded_suffixes:
+                continue
+            relative = file_path.relative_to(root_parent)
+            target = output_dir / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(file_path, target)
+
     def _format_build_output(self, output: str) -> list[str]:
         lines: list[str] = []
         for raw_line in output.splitlines():
@@ -218,12 +243,19 @@ class PydPackager:
             return '调用链接器生成 pyd 文件'
         return line
 
-    def _collect_built_files(self, output_dir: Path, source_path: Path, include_py_sources: bool) -> list[Path]:
+    def _collect_built_files(self, output_dir: Path, source_path: Path, include_py_sources: bool, include_non_py_files: bool) -> list[Path]:
         built_files = sorted(path for path in output_dir.rglob('*.pyd'))
         if source_path.is_dir():
             built_files.extend(sorted(path for path in output_dir.rglob('__init__.py')))
         if include_py_sources:
             built_files.extend(sorted(path for path in output_dir.rglob('*.py')))
+        if include_non_py_files:
+            built_files.extend(
+                sorted(
+                    path for path in output_dir.rglob('*')
+                    if path.is_file() and path.suffix.lower() not in {'.py', '.pyc', '.pyo', '.pyd', '.so', '.dll', '.obj', '.exp', '.lib'}
+                )
+            )
         return built_files
 
 
@@ -421,6 +453,7 @@ def build_pyd(source_path: str, output_dir: str, python_executable: str | None =
         python_executable=Path(python_executable or sys.executable),
         keep_build_artifacts=options.keep_build_artifacts,
         include_py_sources=options.include_py_sources,
+        include_non_py_files=options.include_non_py_files,
         clean_output_dir=options.clean_output_dir,
     )
     return PydPackager().build(request, log=log)

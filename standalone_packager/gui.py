@@ -210,11 +210,14 @@ class PackagerWindow(QMainWindow):
         self.clean_output_check = QCheckBox('打包前清空输出目录')
         self.keep_artifacts_check = QCheckBox('保留中间构建产物')
         self.include_sources_check = QCheckBox('同时复制 .py 源文件')
+        self.include_non_py_files_check = QCheckBox('复制非 Python 资源文件')
+        self.include_non_py_files_check.setChecked(True)
         options_layout.addWidget(self.clean_output_check)
         options_layout.addWidget(self.keep_artifacts_check)
         options_layout.addWidget(self.include_sources_check)
+        options_layout.addWidget(self.include_non_py_files_check)
 
-        option_hint = QLabel('保留构建产物适合定位编译问题；复制源文件适合混合发布。')
+        option_hint = QLabel('保留构建产物适合定位编译问题；复制源文件适合混合发布；资源文件默认原样复制并保留目录结构。')
         option_hint.setObjectName('HintLabel')
         option_hint.setWordWrap(True)
         options_layout.addWidget(option_hint)
@@ -522,7 +525,7 @@ class PackagerWindow(QMainWindow):
             self._append_log('info', f'Python(实际构建): {build_python_exe}')
         self._append_log('info', f'解释器来源: {self.python_source_label.text()}')
         self._append_log('info', f'模式: {self._current_mode()}')
-        self._append_log('info', f'选项: 清空输出={self.clean_output_check.isChecked()} 保留构建产物={self.keep_artifacts_check.isChecked()} 复制源文件={self.include_sources_check.isChecked()}')
+        self._append_log('info', f'选项: 清空输出={self.clean_output_check.isChecked()} 保留构建产物={self.keep_artifacts_check.isChecked()} 复制源文件={self.include_sources_check.isChecked()} 复制资源文件={self.include_non_py_files_check.isChecked()}')
 
         thread = threading.Thread(target=self._run_build, args=(source, output, build_python_exe), daemon=True)
         thread.start()
@@ -531,6 +534,7 @@ class PackagerWindow(QMainWindow):
         options = BuildOptions(
             keep_build_artifacts=self.keep_artifacts_check.isChecked(),
             include_py_sources=self.include_sources_check.isChecked(),
+            include_non_py_files=self.include_non_py_files_check.isChecked(),
             clean_output_dir=self.clean_output_check.isChecked(),
         )
         try:
