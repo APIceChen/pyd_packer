@@ -1,0 +1,6 @@
+docs/**
+!docs/KEEP.txt
+assets/private/
+*.log
+temp/
+ignored_dir/
