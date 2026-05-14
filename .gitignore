@@ -44,3 +44,4 @@ case1_single_stdlib.cp313-win_amd64.pyd
 tmp_check_build_env.py
 tmp_check_interpreters.py
 tmp_store
+pic

@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path
+import os
 import shutil
 import subprocess
 import sys
@@ -9,6 +10,9 @@ import tempfile
 import textwrap
 import tomllib
 from typing import Callable
+
+from pathspec import PathSpec
+from pathspec.patterns.gitwildmatch import GitWildMatchPattern
 
 
 REQUIRED_BUILD_PACKAGES = ('setuptools', 'Cython')
@@ -75,6 +79,7 @@ class BuildRequest:
     include_non_py_files: bool = True
     clean_output_dir: bool = False
     exclude_patterns: tuple[str, ...] = DEFAULT_EXCLUDE_PATTERNS
+    parallel_jobs: int = 0
 
 
 @dataclass(slots=True)
@@ -94,6 +99,7 @@ class BuildOptions:
     include_non_py_files: bool = True
     clean_output_dir: bool = False
     exclude_patterns: tuple[str, ...] = DEFAULT_EXCLUDE_PATTERNS
+    parallel_jobs: int = 0
 
 
 LogCallback = Callable[[str, str], None]
@@ -106,6 +112,7 @@ class PackagerError(RuntimeError):
 class PydPackager:
     def __init__(self) -> None:
         self._skipped_files: list[Path] = []
+        self._exclude_spec_cache: dict[tuple[str, tuple[str, ...]], PathSpec] = {}
 
     def build(self, request: BuildRequest, log: LogCallback | None = None) -> BuildResult:
         self._skipped_files = []
@@ -140,7 +147,10 @@ class PydPackager:
         with tempfile.TemporaryDirectory(prefix='standalone_packager_') as tmp_dir:
             tmp_root = Path(tmp_dir)
             setup_path = tmp_root / 'build_pyd.py'
-            self._write_setup_script(setup_path, module_specs, output_dir, request.keep_build_artifacts)
+            parallel_jobs = _resolve_parallel_jobs(request.parallel_jobs, len(module_specs))
+            if log:
+                log('info', f'并行任务数: {parallel_jobs}')
+            self._write_setup_script(setup_path, module_specs, output_dir, request.keep_build_artifacts, parallel_jobs)
             process = subprocess.Popen(
                 [str(python_executable), str(setup_path)],
                 stdout=subprocess.PIPE,
@@ -206,24 +216,36 @@ class PydPackager:
             specs.append((module_name, file_path.as_posix()))
         return specs
 
-    def _write_setup_script(self, setup_path: Path, module_specs: list[tuple[str, str]], output_dir: Path, keep_build_artifacts: bool) -> None:
+    def _write_setup_script(self, setup_path: Path, module_specs: list[tuple[str, str]], output_dir: Path, keep_build_artifacts: bool, parallel_jobs: int) -> None:
         script = textwrap.dedent(
             f'''
             from pathlib import Path
             from setuptools import Extension, setup
             from Cython.Build import cythonize
+            import os
             import shutil
 
             module_specs = {module_specs!r}
             output_dir = Path(r"{str(output_dir)}")
             build_temp = output_dir / '.packager_build'
             keep_build_artifacts = {keep_build_artifacts!r}
+            parallel_jobs = {parallel_jobs!r}
 
             extensions = [Extension(module_name, [source_path]) for module_name, source_path in module_specs]
             generated_c_files = [Path(source_path).with_suffix('.c') for _, source_path in module_specs]
+            build_args = ['build_ext']
+            if parallel_jobs > 1:
+                build_args.extend(['--parallel', str(parallel_jobs)])
+            build_args.extend(['--build-lib', str(output_dir), '--build-temp', str(build_temp)])
+            for extension in extensions:
+                extension.extra_compile_args = ['/MP']
             setup(
-                script_args=['build_ext', '--build-lib', str(output_dir), '--build-temp', str(build_temp)],
-                ext_modules=cythonize(extensions, compiler_directives={{'language_level': '3'}}, quiet=True),
+                script_args=build_args,
+                ext_modules=cythonize(
+                    extensions,
+                    compiler_directives={{'language_level': '3'}},
+                    quiet=True,
+                ),
                 packages=[],
                 py_modules=[],
             )
@@ -296,7 +318,16 @@ class PydPackager:
             relative = file_path.resolve().relative_to(source_root.resolve())
         except ValueError:
             return False
-        return _matches_exclude_patterns(relative, exclude_patterns)
+        spec = self._get_exclude_spec(source_root, exclude_patterns)
+        return _matches_exclude_spec(relative, spec)
+
+    def _get_exclude_spec(self, source_root: Path, exclude_patterns: tuple[str, ...]) -> PathSpec:
+        cache_key = (str(source_root.resolve()).lower(), exclude_patterns)
+        spec = self._exclude_spec_cache.get(cache_key)
+        if spec is None:
+            spec = PathSpec.from_lines(GitWildMatchPattern, exclude_patterns)
+            self._exclude_spec_cache[cache_key] = spec
+        return spec
 
     def _format_build_output(self, output: str) -> list[str]:
         lines: list[str] = []
@@ -361,6 +392,16 @@ class PydPackager:
                 )
             )
         return built_files
+
+
+def _resolve_parallel_jobs(parallel_jobs: int, module_count: int) -> int:
+    if module_count <= 1:
+        return 1
+    cpu_count = os.cpu_count() or 1
+    auto_jobs = min(cpu_count, module_count, 8)
+    if parallel_jobs <= 0:
+        return max(1, auto_jobs)
+    return max(1, min(parallel_jobs, module_count))
 
 
 def load_project_exclude_patterns(project_root: str | Path, base_patterns: tuple[str, ...] = DEFAULT_EXCLUDE_PATTERNS) -> tuple[str, ...]:
@@ -570,9 +611,10 @@ def copy_python_package_markers(source_path: Path, output_dir: Path, exclude_pat
         return
     source_has_init = (source_path / '__init__.py').exists()
     root_base = source_path.parent if source_has_init else source_path
+    exclude_spec = PathSpec.from_lines(GitWildMatchPattern, exclude_patterns)
     for init_file in source_path.rglob('__init__.py'):
         relative_to_source = init_file.relative_to(source_path)
-        if _matches_exclude_patterns(relative_to_source, exclude_patterns):
+        if _matches_exclude_spec(relative_to_source, exclude_spec):
             continue
         relative = init_file.relative_to(root_base)
         target = output_dir / relative
@@ -580,28 +622,14 @@ def copy_python_package_markers(source_path: Path, output_dir: Path, exclude_pat
         shutil.copy2(init_file, target)
 
 
-def _matches_exclude_patterns(relative_path: Path, exclude_patterns: tuple[str, ...]) -> bool:
-    relative_posix = PurePosixPath(relative_path.as_posix())
-    matched = False
-    for pattern in exclude_patterns:
-        normalized = pattern.replace('\\', '/').strip()
-        if not normalized:
-            continue
-        is_negation = normalized.startswith('!')
-        if is_negation:
-            normalized = normalized[1:]
-            if not normalized:
-                continue
-        current_match = False
-        if relative_posix.match(normalized):
-            current_match = True
-        elif normalized.endswith('/**'):
-            base = normalized[:-3].rstrip('/')
-            if base and (relative_posix == PurePosixPath(base) or str(relative_posix).startswith(base + '/')):
-                current_match = True
-        if current_match:
-            matched = not is_negation
-    return matched
+def _matches_exclude_spec(relative_path: Path, exclude_spec: PathSpec) -> bool:
+    relative_posix = relative_path.as_posix().strip('/')
+    if not relative_posix:
+        return False
+    candidates = [relative_posix]
+    if relative_path.suffix == '':
+        candidates.append(relative_posix + '/')
+    return any(exclude_spec.match_file(candidate) for candidate in candidates)
 
 
 def build_pyd(source_path: str, output_dir: str, python_executable: str | None = None, options: BuildOptions | None = None, log: LogCallback | None = None) -> BuildResult:
@@ -615,5 +643,6 @@ def build_pyd(source_path: str, output_dir: str, python_executable: str | None =
         include_non_py_files=options.include_non_py_files,
         clean_output_dir=options.clean_output_dir,
         exclude_patterns=options.exclude_patterns,
+        parallel_jobs=options.parallel_jobs,
     )
     return PydPackager().build(request, log=log)

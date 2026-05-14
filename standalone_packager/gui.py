@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QRadioButton,
     QSizePolicy,
+    QSpinBox,
     QSplitter,
     QStatusBar,
     QVBoxLayout,
@@ -279,27 +280,43 @@ class PackagerWindow(QMainWindow):
 
         options_group = QGroupBox('构建选项')
         options_layout = QVBoxLayout(options_group)
-        options_layout.setSpacing(8)
+        options_layout.setSpacing(6)
         self.clean_output_check = QCheckBox('打包前清空输出目录')
         self.keep_artifacts_check = QCheckBox('保留中间构建产物')
         self.include_sources_check = QCheckBox('同时复制 .py 源文件')
         self.include_non_py_files_check = QCheckBox('复制非 Python 资源文件')
         self.include_non_py_files_check.setChecked(True)
+        self.parallel_jobs_spin = QSpinBox()
+        self.parallel_jobs_spin.setRange(0, 64)
+        self.parallel_jobs_spin.setValue(0)
+        self.parallel_jobs_spin.setSpecialValueText('自动')
+        self.parallel_jobs_spin.setToolTip('0 表示自动按模块数和 CPU 核心数选择并行任务数')
+        self.parallel_jobs_spin.setMaximumWidth(80)
+
+        action_row = QHBoxLayout()
+        action_row.setContentsMargins(0, 0, 0, 0)
+        action_row.setSpacing(12)
+        parallel_label = QLabel('并行任务数:')
+        parallel_label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        action_row.addWidget(parallel_label)
+        action_row.addWidget(self.parallel_jobs_spin)
+        action_row.addStretch(1)
+        self.exclude_manage_button = QPushButton('管理排除规则')
+        self.exclude_manage_button.clicked.connect(self._open_exclude_dialog)
+        action_row.addWidget(self.exclude_manage_button)
+
         self.exclude_summary_label = QLabel()
         self.exclude_summary_label.setObjectName('HintLabel')
         self.exclude_summary_label.setWordWrap(True)
-        self.exclude_summary_label.setMinimumHeight(44)
-        self.exclude_manage_button = QPushButton('管理排除规则')
-        self.exclude_manage_button.clicked.connect(self._open_exclude_dialog)
 
         options_layout.addWidget(self.clean_output_check)
         options_layout.addWidget(self.keep_artifacts_check)
         options_layout.addWidget(self.include_sources_check)
         options_layout.addWidget(self.include_non_py_files_check)
+        options_layout.addLayout(action_row)
         options_layout.addWidget(self.exclude_summary_label)
-        options_layout.addWidget(self.exclude_manage_button)
 
-        option_hint = QLabel('保留构建产物适合定位编译问题；复制源文件适合混合发布；资源文件默认原样复制并保留目录结构。')
+        option_hint = QLabel('保留构建产物适合定位编译问题；复制源文件适合混合发布；资源文件默认原样复制并保留目录结构；并行任务数建议保持自动。')
         option_hint.setObjectName('HintLabel')
         option_hint.setWordWrap(True)
         options_layout.addWidget(option_hint)
@@ -340,6 +357,8 @@ class PackagerWindow(QMainWindow):
         self.python_combo.currentIndexChanged.connect(self._on_python_combo_changed)
         self.python_source_label = QLabel('未加载')
         self.python_source_label.setObjectName('HintLabel')
+        self.python_source_label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.python_source_label.setFixedSize(self.python_source_label.sizeHint())
 
         layout.addWidget(self.python_combo, 1)
         layout.addWidget(self.python_source_label)
@@ -658,6 +677,7 @@ class PackagerWindow(QMainWindow):
         self._append_log('info', f'解释器来源: {self.python_source_label.text()}')
         self._append_log('info', f'模式: {self._current_mode()}')
         self._append_log('info', f'排除规则数量: {len(exclude_patterns)}')
+        self._append_log('info', f'并行任务数: {self.parallel_jobs_spin.value() or "自动"}')
         self._append_log('info', f'选项: 清空输出={self.clean_output_check.isChecked()} 保留构建产物={self.keep_artifacts_check.isChecked()} 复制源文件={self.include_sources_check.isChecked()} 复制资源文件={self.include_non_py_files_check.isChecked()}')
 
         thread = threading.Thread(target=self._run_build, args=(source, output, build_python_exe, exclude_patterns), daemon=True)
@@ -670,6 +690,7 @@ class PackagerWindow(QMainWindow):
             include_non_py_files=self.include_non_py_files_check.isChecked(),
             clean_output_dir=self.clean_output_check.isChecked(),
             exclude_patterns=exclude_patterns,
+            parallel_jobs=self.parallel_jobs_spin.value(),
         )
         try:
             result = build_pyd(source, output, python_exe, options=options, log=self._queue_log)

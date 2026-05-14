@@ -1,4 +1,5 @@
 from standalone_packager.gui import run_app
+from standalone_packager.main import main
 from standalone_packager.packager import (
     BUILD_ENV_ROOT,
     BuildEnvironmentInfo,
@@ -21,6 +22,7 @@ from standalone_packager.packager import (
 
 __all__ = [
     'run_app',
+    'main',
     'BUILD_ENV_ROOT',
     'BuildEnvironmentInfo',
     'BuildOptions',
