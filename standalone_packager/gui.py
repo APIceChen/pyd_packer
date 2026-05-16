@@ -44,6 +44,7 @@ from standalone_packager.packager import (
     REQUIRED_BUILD_PACKAGES,
     build_pyd,
     check_build_dependencies,
+    check_msvc_environment,
     discover_uv_python_interpreters,
     ensure_build_environment_with_uv,
     install_build_dependencies_with_uv,
@@ -153,6 +154,8 @@ class PackagerWindow(QMainWindow):
         self.build_button.clicked.connect(self._start_build)
         self.check_python_button = QPushButton('检查依赖')
         self.check_python_button.clicked.connect(self._check_selected_python_dependencies)
+        self.check_msvc_button = QPushButton('检查 MSVC')
+        self.check_msvc_button.clicked.connect(self._check_msvc_environment)
         self.install_python_button = QPushButton('准备构建环境')
         self.install_python_button.clicked.connect(self._install_selected_python_dependencies)
         self.refresh_python_button = QPushButton('刷新解释器')
@@ -163,6 +166,7 @@ class PackagerWindow(QMainWindow):
         self.open_output_button.clicked.connect(self._open_output_dir)
         action_row.addWidget(self.build_button)
         action_row.addWidget(self.check_python_button)
+        action_row.addWidget(self.check_msvc_button)
         action_row.addWidget(self.install_python_button)
         action_row.addWidget(self.refresh_python_button)
         action_row.addWidget(self.clear_log_button)
@@ -273,53 +277,69 @@ class PackagerWindow(QMainWindow):
         form.addRow('解释器路径', self._path_row(self.python_path_edit, self._choose_python))
         basic_layout.addLayout(form)
 
-        basic_hint = QLabel('优先使用 uv 已管理的解释器；手动路径适合外部 Python 或便携解释器。')
+        basic_hint = QLabel('优先使用 uv 管理的解释器；手动路径适合外部 Python。')
         basic_hint.setObjectName('HintLabel')
-        basic_hint.setWordWrap(True)
         basic_layout.addWidget(basic_hint)
 
         options_group = QGroupBox('构建选项')
         options_layout = QVBoxLayout(options_group)
-        options_layout.setSpacing(6)
-        self.clean_output_check = QCheckBox('打包前清空输出目录')
-        self.keep_artifacts_check = QCheckBox('保留中间构建产物')
-        self.include_sources_check = QCheckBox('同时复制 .py 源文件')
-        self.include_non_py_files_check = QCheckBox('复制非 Python 资源文件')
+        options_layout.setSpacing(8)
+
+        checkbox_row1 = QHBoxLayout()
+        checkbox_row1.setSpacing(16)
+        self.clean_output_check = QCheckBox('清空输出目录')
+        self.keep_artifacts_check = QCheckBox('保留构建产物')
+        checkbox_row1.addWidget(self.clean_output_check)
+        checkbox_row1.addWidget(self.keep_artifacts_check)
+        checkbox_row1.addStretch(1)
+
+        checkbox_row2 = QHBoxLayout()
+        checkbox_row2.setSpacing(16)
+        self.include_sources_check = QCheckBox('复制 .py 源文件')
+        self.include_non_py_files_check = QCheckBox('复制资源文件')
         self.include_non_py_files_check.setChecked(True)
+        checkbox_row2.addWidget(self.include_sources_check)
+        checkbox_row2.addWidget(self.include_non_py_files_check)
+        checkbox_row2.addStretch(1)
+
         self.parallel_jobs_spin = QSpinBox()
         self.parallel_jobs_spin.setRange(0, 64)
         self.parallel_jobs_spin.setValue(0)
         self.parallel_jobs_spin.setSpecialValueText('自动')
         self.parallel_jobs_spin.setToolTip('0 表示自动按模块数和 CPU 核心数选择并行任务数')
-        self.parallel_jobs_spin.setMaximumWidth(80)
+        self.parallel_jobs_spin.setMaximumWidth(70)
 
-        action_row = QHBoxLayout()
-        action_row.setContentsMargins(0, 0, 0, 0)
-        action_row.setSpacing(12)
-        parallel_label = QLabel('并行任务数:')
+        self.init_strategy_combo = QComboBox()
+        self.init_strategy_combo.addItem('保留原 __init__.py', 'preserve')
+        self.init_strategy_combo.addItem('生成空 __init__.py', 'empty')
+        self.init_strategy_combo.addItem('不复制', 'skip')
+        self.init_strategy_combo.setToolTip('控制包标记文件 __init__.py 的处理方式')
+
+        settings_row = QHBoxLayout()
+        settings_row.setContentsMargins(0, 0, 0, 0)
+        settings_row.setSpacing(10)
+        parallel_label = QLabel('并行:')
         parallel_label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-        action_row.addWidget(parallel_label)
-        action_row.addWidget(self.parallel_jobs_spin)
-        action_row.addStretch(1)
-        self.exclude_manage_button = QPushButton('管理排除规则')
+        settings_row.addWidget(parallel_label)
+        settings_row.addWidget(self.parallel_jobs_spin)
+        settings_row.addSpacing(20)
+        init_label = QLabel('__init__:')
+        init_label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        settings_row.addWidget(init_label)
+        settings_row.addWidget(self.init_strategy_combo)
+        settings_row.addStretch(1)
+        self.exclude_manage_button = QPushButton('排除规则')
         self.exclude_manage_button.clicked.connect(self._open_exclude_dialog)
-        action_row.addWidget(self.exclude_manage_button)
+        settings_row.addWidget(self.exclude_manage_button)
 
         self.exclude_summary_label = QLabel()
         self.exclude_summary_label.setObjectName('HintLabel')
-        self.exclude_summary_label.setWordWrap(True)
+        self.exclude_summary_label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
 
-        options_layout.addWidget(self.clean_output_check)
-        options_layout.addWidget(self.keep_artifacts_check)
-        options_layout.addWidget(self.include_sources_check)
-        options_layout.addWidget(self.include_non_py_files_check)
-        options_layout.addLayout(action_row)
+        options_layout.addLayout(checkbox_row1)
+        options_layout.addLayout(checkbox_row2)
+        options_layout.addLayout(settings_row)
         options_layout.addWidget(self.exclude_summary_label)
-
-        option_hint = QLabel('保留构建产物适合定位编译问题；复制源文件适合混合发布；资源文件默认原样复制并保留目录结构；并行任务数建议保持自动。')
-        option_hint.setObjectName('HintLabel')
-        option_hint.setWordWrap(True)
-        options_layout.addWidget(option_hint)
         options_layout.addStretch(1)
         self._refresh_exclude_summary()
 
@@ -337,15 +357,17 @@ class PackagerWindow(QMainWindow):
 
     def _refresh_exclude_summary(self) -> None:
         patterns = list(self.exclude_patterns)
-        preview = '、'.join(patterns[:3])
-        if len(patterns) > 3:
-            preview += f' 等 {len(patterns)} 条'
-        elif not preview:
-            preview = '无排除规则'
         default_set = set(self.default_exclude_patterns)
         project_count = sum(1 for item in patterns if item not in default_set)
-        self.exclude_summary_label.setText(f'排除规则：{preview}｜项目附加 {project_count} 条')
-        self.exclude_summary_label.setToolTip('\n'.join(patterns) if patterns else '无排除规则')
+        total = len(patterns)
+        if not patterns:
+            text = '排除规则：无'
+        elif project_count > 0:
+            text = f'排除规则：{total} 条（含 {project_count} 条项目规则）'
+        else:
+            text = f'排除规则：{total} 条（系统默认）'
+        self.exclude_summary_label.setText(text)
+        self.exclude_summary_label.setToolTip('\n'.join(patterns[:20]) + (f'\n... 等共 {len(patterns)} 条' if len(patterns) > 20 else '') if patterns else '无排除规则')
 
     def _python_selector_row(self) -> QWidget:
         wrapper = QWidget()
@@ -357,8 +379,7 @@ class PackagerWindow(QMainWindow):
         self.python_combo.currentIndexChanged.connect(self._on_python_combo_changed)
         self.python_source_label = QLabel('未加载')
         self.python_source_label.setObjectName('HintLabel')
-        self.python_source_label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-        self.python_source_label.setFixedSize(self.python_source_label.sizeHint())
+        self.python_source_label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
 
         layout.addWidget(self.python_combo, 1)
         layout.addWidget(self.python_source_label)
@@ -374,9 +395,8 @@ class PackagerWindow(QMainWindow):
         log_layout = QVBoxLayout(log_group)
         log_layout.setSpacing(8)
 
-        log_hint = QLabel('构建过程中的标准输出、错误输出、解释器发现结果和最终生成文件会显示在这里。\n若日志较长，可直接滚动查看完整细节。')
+        log_hint = QLabel('构建输出、错误信息、解释器发现结果和生成文件会显示在此。')
         log_hint.setObjectName('HintLabel')
-        log_hint.setWordWrap(True)
         log_layout.addWidget(log_hint)
 
         self.current_task_label = QLabel('当前任务：等待开始')
@@ -545,6 +565,16 @@ class PackagerWindow(QMainWindow):
             QMessageBox.information(self, '解释器依赖检查', message)
         self._update_python_dependency_status(result)
 
+    def _check_msvc_environment(self) -> None:
+        result = check_msvc_environment()
+        if result.available:
+            self._append_log('success', f'MSVC 编译环境可用: {result.cl_path}')
+            QMessageBox.information(self, 'MSVC 检查', f'MSVC 编译环境可用。\n\ncl.exe: {result.cl_path}\nlink.exe: {result.link_path}')
+            return
+        message = '未检测到完整 MSVC 编译环境，请安装 Visual Studio Build Tools，并在 Developer Command Prompt 或已配置 PATH 的环境中运行。'
+        self._append_log('error', message)
+        QMessageBox.warning(self, 'MSVC 检查', message)
+
     def _install_selected_python_dependencies(self) -> None:
         python_exe = self.python_path_edit.text().strip()
         if not python_exe:
@@ -661,6 +691,7 @@ class PackagerWindow(QMainWindow):
         self._build_started_at = time.perf_counter()
         self.build_button.setEnabled(False)
         self.check_python_button.setEnabled(False)
+        self.check_msvc_button.setEnabled(False)
         self.install_python_button.setEnabled(False)
         self.refresh_python_button.setEnabled(False)
         self.progress.setRange(0, 0)
@@ -678,7 +709,7 @@ class PackagerWindow(QMainWindow):
         self._append_log('info', f'模式: {self._current_mode()}')
         self._append_log('info', f'排除规则数量: {len(exclude_patterns)}')
         self._append_log('info', f'并行任务数: {self.parallel_jobs_spin.value() or "自动"}')
-        self._append_log('info', f'选项: 清空输出={self.clean_output_check.isChecked()} 保留构建产物={self.keep_artifacts_check.isChecked()} 复制源文件={self.include_sources_check.isChecked()} 复制资源文件={self.include_non_py_files_check.isChecked()}')
+        self._append_log('info', f'选项: 清空输出={self.clean_output_check.isChecked()} 保留构建产物={self.keep_artifacts_check.isChecked()} 复制源文件={self.include_sources_check.isChecked()} 复制资源文件={self.include_non_py_files_check.isChecked()} __init__.py处理={self.init_strategy_combo.currentText()}')
 
         thread = threading.Thread(target=self._run_build, args=(source, output, build_python_exe, exclude_patterns), daemon=True)
         thread.start()
@@ -691,6 +722,7 @@ class PackagerWindow(QMainWindow):
             clean_output_dir=self.clean_output_check.isChecked(),
             exclude_patterns=exclude_patterns,
             parallel_jobs=self.parallel_jobs_spin.value(),
+            init_file_strategy=self.init_strategy_combo.currentData(),
         )
         try:
             result = build_pyd(source, output, python_exe, options=options, log=self._queue_log)
@@ -701,6 +733,8 @@ class PackagerWindow(QMainWindow):
                 self.log_queue.put(('summary', f'错误日志条数: {len(result.error_messages)}'))
                 for message in result.error_messages[:5]:
                     self.log_queue.put(('summary_error', message))
+            if result.log_file:
+                self.log_queue.put(('success', f'完整构建日志: {result.log_file}'))
             if result.skipped_files:
                 preview = ', '.join(path.name for path in result.skipped_files[:5])
                 if len(result.skipped_files) > 5:
@@ -776,6 +810,7 @@ class PackagerWindow(QMainWindow):
         elapsed = time.perf_counter() - self._build_started_at if self._build_started_at else 0.0
         self.build_button.setEnabled(True)
         self.check_python_button.setEnabled(True)
+        self.check_msvc_button.setEnabled(True)
         self.install_python_button.setEnabled(True)
         self.refresh_python_button.setEnabled(True)
         self.progress.setRange(0, 100)
