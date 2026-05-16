@@ -31,6 +31,8 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QSplitter,
     QStatusBar,
+    QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -47,6 +49,7 @@ from standalone_packager.packager import (
     check_msvc_environment,
     discover_uv_python_interpreters,
     ensure_build_environment_with_uv,
+    preview_build_files,
     install_build_dependencies_with_uv,
     load_project_exclude_patterns,
 )
@@ -113,6 +116,64 @@ class ExcludePatternsDialog(QDialog):
         return [line.strip() for line in self.editor.toPlainText().splitlines() if line.strip()]
 
 
+class BuildPreviewDialog(QDialog):
+    def __init__(self, source_path: Path, result, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.source_path = source_path.resolve()
+        self.setWindowTitle('文件预览')
+        self.resize(900, 640)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(10)
+
+        summary = QLabel(f'待编译 {len(result.module_files)} 个｜资源 {len(result.resource_files)} 个｜跳过 {len(result.skipped_files)} 个')
+        summary.setObjectName('HintLabel')
+        layout.addWidget(summary)
+
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(['文件', '处理方式'])
+        self.tree.setColumnWidth(0, 560)
+        layout.addWidget(self.tree, 1)
+
+        self._nodes: dict[str, QTreeWidgetItem] = {}
+        self._add_group('待编译 .py', result.module_files, '编译为 .pyd')
+        self._add_group('资源文件', result.resource_files, '复制资源')
+        self._add_group('跳过文件', result.skipped_files, '跳过/保留入口')
+        self.tree.expandToDepth(1)
+
+        button_row = QHBoxLayout()
+        button_row.addStretch(1)
+        close_button = QPushButton('关闭')
+        close_button.clicked.connect(self.accept)
+        button_row.addWidget(close_button)
+        layout.addLayout(button_row)
+
+    def _relative_label(self, path: Path) -> str:
+        try:
+            return path.resolve().relative_to(self.source_path).as_posix()
+        except ValueError:
+            return str(path)
+
+    def _add_group(self, title: str, files: list[Path], action: str) -> None:
+        group = QTreeWidgetItem([f'{title} ({len(files)})', action])
+        self.tree.addTopLevelItem(group)
+        group_key = title
+        for file_path in sorted(files, key=lambda item: self._relative_label(item)):
+            relative = self._relative_label(file_path)
+            parent = group
+            prefix = group_key
+            parts = relative.split('/')
+            for part in parts[:-1]:
+                prefix = f'{prefix}/{part}'
+                node = self._nodes.get(prefix)
+                if node is None:
+                    node = QTreeWidgetItem([part, '目录'])
+                    parent.addChild(node)
+                    self._nodes[prefix] = node
+                parent = node
+            parent.addChild(QTreeWidgetItem([parts[-1], action]))
+
+
 class PackagerWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -152,6 +213,8 @@ class PackagerWindow(QMainWindow):
         action_row.setSpacing(8)
         self.build_button = QPushButton('开始打包')
         self.build_button.clicked.connect(self._start_build)
+        self.preview_button = QPushButton('预览文件')
+        self.preview_button.clicked.connect(self._preview_build_files)
         self.check_python_button = QPushButton('检查依赖')
         self.check_python_button.clicked.connect(self._check_selected_python_dependencies)
         self.check_msvc_button = QPushButton('检查 MSVC')
@@ -165,6 +228,7 @@ class PackagerWindow(QMainWindow):
         self.open_output_button = QPushButton('打开输出目录')
         self.open_output_button.clicked.connect(self._open_output_dir)
         action_row.addWidget(self.build_button)
+        action_row.addWidget(self.preview_button)
         action_row.addWidget(self.check_python_button)
         action_row.addWidget(self.check_msvc_button)
         action_row.addWidget(self.install_python_button)
@@ -298,6 +362,8 @@ class PackagerWindow(QMainWindow):
         self.include_sources_check = QCheckBox('复制 .py 源文件')
         self.include_non_py_files_check = QCheckBox('复制资源文件')
         self.include_non_py_files_check.setChecked(True)
+        self.entry_files_edit = QLineEdit()
+        self.entry_files_edit.setPlaceholderText('目录模式入口文件，如 main.py; app/start.py')
         checkbox_row2.addWidget(self.include_sources_check)
         checkbox_row2.addWidget(self.include_non_py_files_check)
         checkbox_row2.addStretch(1)
@@ -338,6 +404,7 @@ class PackagerWindow(QMainWindow):
 
         options_layout.addLayout(checkbox_row1)
         options_layout.addLayout(checkbox_row2)
+        options_layout.addWidget(self.entry_files_edit)
         options_layout.addLayout(settings_row)
         options_layout.addWidget(self.exclude_summary_label)
         options_layout.addStretch(1)
@@ -538,6 +605,32 @@ class PackagerWindow(QMainWindow):
         if gitignore_path.exists():
             self._append_log('info', f'已合并项目 .gitignore 规则: {gitignore_path}')
 
+    def _entry_files(self) -> tuple[str, ...]:
+        raw = self.entry_files_edit.text().strip()
+        if not raw:
+            return ()
+        return tuple(item.strip().replace('\\', '/') for item in raw.replace(',', ';').split(';') if item.strip())
+
+    def _preview_build_files(self) -> None:
+        source = self.source_edit.text().strip()
+        if not source:
+            QMessageBox.critical(self, '错误', '请先选择源路径')
+            return
+        try:
+            result = preview_build_files(
+                source,
+                exclude_patterns=tuple(self.exclude_patterns),
+                include_non_py_files=self.include_non_py_files_check.isChecked(),
+                entry_files=self._entry_files(),
+            )
+        except PackagerError as exc:
+            self._append_log('error', str(exc))
+            QMessageBox.critical(self, '预览失败', str(exc))
+            return
+        self._append_log('info', f'预览：待编译 {len(result.module_files)} 个 .py，资源 {len(result.resource_files)} 个，跳过 {len(result.skipped_files)} 个')
+        dialog = BuildPreviewDialog(Path(source), result, self)
+        dialog.exec()
+
     def _check_selected_python_dependencies(self) -> None:
         python_exe = self.python_path_edit.text().strip()
         if not python_exe:
@@ -690,6 +783,7 @@ class PackagerWindow(QMainWindow):
         self._is_building = True
         self._build_started_at = time.perf_counter()
         self.build_button.setEnabled(False)
+        self.preview_button.setEnabled(False)
         self.check_python_button.setEnabled(False)
         self.check_msvc_button.setEnabled(False)
         self.install_python_button.setEnabled(False)
@@ -709,7 +803,7 @@ class PackagerWindow(QMainWindow):
         self._append_log('info', f'模式: {self._current_mode()}')
         self._append_log('info', f'排除规则数量: {len(exclude_patterns)}')
         self._append_log('info', f'并行任务数: {self.parallel_jobs_spin.value() or "自动"}')
-        self._append_log('info', f'选项: 清空输出={self.clean_output_check.isChecked()} 保留构建产物={self.keep_artifacts_check.isChecked()} 复制源文件={self.include_sources_check.isChecked()} 复制资源文件={self.include_non_py_files_check.isChecked()} __init__.py处理={self.init_strategy_combo.currentText()}')
+        self._append_log('info', f'选项: 清空输出={self.clean_output_check.isChecked()} 保留构建产物={self.keep_artifacts_check.isChecked()} 复制源文件={self.include_sources_check.isChecked()} 复制资源文件={self.include_non_py_files_check.isChecked()} __init__.py处理={self.init_strategy_combo.currentText()} 入口文件={"; ".join(self._entry_files()) or "无"}')
 
         thread = threading.Thread(target=self._run_build, args=(source, output, build_python_exe, exclude_patterns), daemon=True)
         thread.start()
@@ -723,6 +817,7 @@ class PackagerWindow(QMainWindow):
             exclude_patterns=exclude_patterns,
             parallel_jobs=self.parallel_jobs_spin.value(),
             init_file_strategy=self.init_strategy_combo.currentData(),
+            entry_files=self._entry_files(),
         )
         try:
             result = build_pyd(source, output, python_exe, options=options, log=self._queue_log)
@@ -809,6 +904,7 @@ class PackagerWindow(QMainWindow):
         self._is_building = False
         elapsed = time.perf_counter() - self._build_started_at if self._build_started_at else 0.0
         self.build_button.setEnabled(True)
+        self.preview_button.setEnabled(True)
         self.check_python_button.setEnabled(True)
         self.check_msvc_button.setEnabled(True)
         self.install_python_button.setEnabled(True)
