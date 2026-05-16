@@ -41,6 +41,7 @@ from standalone_packager.packager import (
     BUILD_ENV_ROOT,
     BuildOptions,
     DEFAULT_EXCLUDE_PATTERNS,
+    OutputConflictStrategy,
     PackagerError,
     PythonInterpreterInfo,
     REQUIRED_BUILD_PACKAGES,
@@ -49,9 +50,15 @@ from standalone_packager.packager import (
     check_msvc_environment,
     discover_uv_python_interpreters,
     ensure_build_environment_with_uv,
-    preview_build_files,
+    find_project_dependency_files,
     install_build_dependencies_with_uv,
+    install_requirements_with_uv,
     load_project_exclude_patterns,
+    load_requirements_file,
+    preview_build_files,
+    rebuild_build_environment_with_uv,
+    remove_build_environment_for_python,
+    sync_project_with_uv,
 )
 
 
@@ -184,6 +191,8 @@ class PackagerWindow(QMainWindow):
         self._is_building = False
         self._build_started_at = 0.0
         self.interpreters: list[PythonInterpreterInfo] = []
+        self.project_pyproject_path: Path | None = None
+        self.project_requirements_path: Path | None = None
         self.system_exclude_patterns: list[str] = list(DEFAULT_EXCLUDE_PATTERNS)
         self.project_exclude_patterns: list[str] = []
         self.default_exclude_patterns: list[str] = list(BuildOptions().exclude_patterns)
@@ -219,6 +228,8 @@ class PackagerWindow(QMainWindow):
         self.check_python_button.clicked.connect(self._check_selected_python_dependencies)
         self.check_msvc_button = QPushButton('检查 MSVC')
         self.check_msvc_button.clicked.connect(self._check_msvc_environment)
+        self.rebuild_env_button = QPushButton('重建环境')
+        self.rebuild_env_button.clicked.connect(self._rebuild_selected_build_environment)
         self.install_python_button = QPushButton('准备构建环境')
         self.install_python_button.clicked.connect(self._install_selected_python_dependencies)
         self.refresh_python_button = QPushButton('刷新解释器')
@@ -232,6 +243,7 @@ class PackagerWindow(QMainWindow):
         action_row.addWidget(self.check_python_button)
         action_row.addWidget(self.check_msvc_button)
         action_row.addWidget(self.install_python_button)
+        action_row.addWidget(self.rebuild_env_button)
         action_row.addWidget(self.refresh_python_button)
         action_row.addWidget(self.clear_log_button)
         action_row.addWidget(self.open_output_button)
@@ -353,8 +365,14 @@ class PackagerWindow(QMainWindow):
         checkbox_row1.setSpacing(16)
         self.clean_output_check = QCheckBox('清空输出目录')
         self.keep_artifacts_check = QCheckBox('保留构建产物')
+        self.requirements_check = QCheckBox('安装 requirements.txt')
+        self.requirements_check.setEnabled(False)
+        self.uv_sync_check = QCheckBox('执行 uv sync')
+        self.uv_sync_check.setEnabled(False)
         checkbox_row1.addWidget(self.clean_output_check)
         checkbox_row1.addWidget(self.keep_artifacts_check)
+        checkbox_row1.addWidget(self.requirements_check)
+        checkbox_row1.addWidget(self.uv_sync_check)
         checkbox_row1.addStretch(1)
 
         checkbox_row2 = QHBoxLayout()
@@ -380,6 +398,11 @@ class PackagerWindow(QMainWindow):
         self.init_strategy_combo.addItem('生成空 __init__.py', 'empty')
         self.init_strategy_combo.addItem('不复制', 'skip')
         self.init_strategy_combo.setToolTip('控制包标记文件 __init__.py 的处理方式')
+        self.output_strategy_combo = QComboBox()
+        self.output_strategy_combo.addItem('保留并覆盖同名文件', OutputConflictStrategy.KEEP)
+        self.output_strategy_combo.addItem('打包前清空输出目录', OutputConflictStrategy.CLEAN)
+        self.output_strategy_combo.addItem('输出目录非空则停止', OutputConflictStrategy.FAIL_IF_NOT_EMPTY)
+        self.output_strategy_combo.setToolTip('控制输出目录已有内容的处理方式')
 
         settings_row = QHBoxLayout()
         settings_row.setContentsMargins(0, 0, 0, 0)
@@ -393,6 +416,10 @@ class PackagerWindow(QMainWindow):
         init_label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         settings_row.addWidget(init_label)
         settings_row.addWidget(self.init_strategy_combo)
+        output_label = QLabel('输出:')
+        output_label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        settings_row.addWidget(output_label)
+        settings_row.addWidget(self.output_strategy_combo)
         settings_row.addStretch(1)
         self.exclude_manage_button = QPushButton('排除规则')
         self.exclude_manage_button.clicked.connect(self._open_exclude_dialog)
@@ -604,6 +631,22 @@ class PackagerWindow(QMainWindow):
             self._append_log('info', f'已加载项目配置: {pyproject_path}')
         if gitignore_path.exists():
             self._append_log('info', f'已合并项目 .gitignore 规则: {gitignore_path}')
+        self.project_pyproject_path, self.project_requirements_path = find_project_dependency_files(project_root)
+        self.uv_sync_check.setEnabled(self.project_pyproject_path is not None)
+        self.requirements_check.setEnabled(self.project_requirements_path is not None)
+        self.uv_sync_check.setChecked(False)
+        self.requirements_check.setChecked(False)
+        if self.project_pyproject_path:
+            self._append_log('info', f'已发现 pyproject.toml，可选择执行 uv sync: {self.project_pyproject_path}')
+        requirements = load_requirements_file(project_root)
+        if requirements:
+            self.requirements_check.setChecked(True)
+            self._append_log('info', f'已发现 requirements.txt，共 {len(requirements)} 条依赖')
+
+    def _output_conflict_strategy(self) -> str:
+        if self.clean_output_check.isChecked():
+            return OutputConflictStrategy.CLEAN
+        return self.output_strategy_combo.currentData()
 
     def _entry_files(self) -> tuple[str, ...]:
         raw = self.entry_files_edit.text().strip()
@@ -658,6 +701,45 @@ class PackagerWindow(QMainWindow):
             QMessageBox.information(self, '解释器依赖检查', message)
         self._update_python_dependency_status(result)
 
+    def _sync_project_dependencies(self, python_exe: str, source: str, target_root: str | None = None) -> bool:
+        project_root = Path(target_root or source).resolve()
+        if project_root.is_file():
+            project_root = project_root.parent
+        if self.uv_sync_check.isChecked():
+            try:
+                output = sync_project_with_uv(project_root, python_exe)
+            except PackagerError as exc:
+                self._append_log('error', str(exc))
+                QMessageBox.critical(self, 'uv sync 失败', str(exc))
+                return False
+            self._append_log('success', f'uv sync 执行完成: {project_root}')
+            for line in output.splitlines():
+                if line.strip():
+                    self._append_log('info', line)
+        return self._install_project_requirements(python_exe, source)
+
+    def _install_project_requirements(self, python_exe: str, source: str) -> bool:
+        if not self.requirements_check.isChecked():
+            return True
+        project_root = Path(source).resolve()
+        if project_root.is_file():
+            project_root = project_root.parent
+        requirements = load_requirements_file(project_root)
+        if not requirements:
+            self._append_log('info', '未发现 requirements.txt 或文件中没有可安装依赖')
+            return True
+        try:
+            output = install_requirements_with_uv(python_exe, requirements)
+        except PackagerError as exc:
+            self._append_log('error', str(exc))
+            QMessageBox.critical(self, '安装 requirements.txt 失败', str(exc))
+            return False
+        self._append_log('success', f'已安装 requirements.txt 依赖，共 {len(requirements)} 条')
+        for line in output.splitlines():
+            if line.strip():
+                self._append_log('info', line)
+        return True
+
     def _check_msvc_environment(self) -> None:
         result = check_msvc_environment()
         if result.available:
@@ -667,6 +749,29 @@ class PackagerWindow(QMainWindow):
         message = '未检测到完整 MSVC 编译环境，请安装 Visual Studio Build Tools，并在 Developer Command Prompt 或已配置 PATH 的环境中运行。'
         self._append_log('error', message)
         QMessageBox.warning(self, 'MSVC 检查', message)
+
+    def _rebuild_selected_build_environment(self) -> None:
+        python_exe = self.python_path_edit.text().strip()
+        if not python_exe:
+            QMessageBox.critical(self, '错误', '请先选择 Python 解释器')
+            return
+        confirm = QMessageBox.question(self, '重建构建环境', f'将删除并重建该解释器的专属构建环境：\n\n{python_exe}\n\n是否继续？')
+        if confirm != QMessageBox.Yes:
+            return
+        try:
+            result = check_build_dependencies(python_exe)
+            if result.is_uv_managed:
+                env_info = rebuild_build_environment_with_uv(python_exe)
+            else:
+                remove_build_environment_for_python(python_exe)
+                env_info = ensure_build_environment_with_uv(python_exe)
+        except PackagerError as exc:
+            self._append_log('error', str(exc))
+            QMessageBox.critical(self, '重建失败', str(exc))
+            return
+        self._append_log('success', f'已重建构建环境: {env_info.environment_dir}')
+        self._append_log('info', f'构建解释器: {env_info.python_executable}')
+        QMessageBox.information(self, '重建完成', f'已重建构建环境：\n{env_info.environment_dir}')
 
     def _install_selected_python_dependencies(self) -> None:
         python_exe = self.python_path_edit.text().strip()
@@ -787,6 +892,7 @@ class PackagerWindow(QMainWindow):
         self.check_python_button.setEnabled(False)
         self.check_msvc_button.setEnabled(False)
         self.install_python_button.setEnabled(False)
+        self.rebuild_env_button.setEnabled(False)
         self.refresh_python_button.setEnabled(False)
         self.progress.setRange(0, 0)
         self.progress.setFormat('打包处理中...')
@@ -803,10 +909,28 @@ class PackagerWindow(QMainWindow):
         self._append_log('info', f'模式: {self._current_mode()}')
         self._append_log('info', f'排除规则数量: {len(exclude_patterns)}')
         self._append_log('info', f'并行任务数: {self.parallel_jobs_spin.value() or "自动"}')
-        self._append_log('info', f'选项: 清空输出={self.clean_output_check.isChecked()} 保留构建产物={self.keep_artifacts_check.isChecked()} 复制源文件={self.include_sources_check.isChecked()} 复制资源文件={self.include_non_py_files_check.isChecked()} __init__.py处理={self.init_strategy_combo.currentText()} 入口文件={"; ".join(self._entry_files()) or "无"}')
+        self._append_log('info', f'选项: 输出策略={self.output_strategy_combo.currentText()} 清空输出={self.clean_output_check.isChecked()} uv_sync={self.uv_sync_check.isChecked()} 安装requirements={self.requirements_check.isChecked()} 保留构建产物={self.keep_artifacts_check.isChecked()} 复制源文件={self.include_sources_check.isChecked()} 复制资源文件={self.include_non_py_files_check.isChecked()} __init__.py处理={self.init_strategy_combo.currentText()} 入口文件={"; ".join(self._entry_files()) or "无"}')
 
         thread = threading.Thread(target=self._run_build, args=(source, output, build_python_exe, exclude_patterns), daemon=True)
         thread.start()
+
+    def _prepare_output_project_for_uv_sync(self, source: str, output: str) -> None:
+        if not self.uv_sync_check.isChecked():
+            return
+        pyproject = self.project_pyproject_path
+        if pyproject is None or not pyproject.exists():
+            return
+        output_root = Path(output).resolve()
+        output_root.mkdir(parents=True, exist_ok=True)
+        target = output_root / 'pyproject.toml'
+        if not target.exists():
+            target.write_text(pyproject.read_text(encoding='utf-8', errors='replace'), encoding='utf-8')
+        uv_lock = pyproject.parent / 'uv.lock'
+        if uv_lock.exists():
+            lock_target = output_root / 'uv.lock'
+            if not lock_target.exists():
+                lock_target.write_text(uv_lock.read_text(encoding='utf-8', errors='replace'), encoding='utf-8')
+        self._append_log('info', f'已准备输出目录 uv 项目配置: {target}')
 
     def _run_build(self, source: str, output: str, python_exe: str, exclude_patterns: tuple[str, ...]) -> None:
         options = BuildOptions(
@@ -814,6 +938,7 @@ class PackagerWindow(QMainWindow):
             include_py_sources=self.include_sources_check.isChecked(),
             include_non_py_files=self.include_non_py_files_check.isChecked(),
             clean_output_dir=self.clean_output_check.isChecked(),
+            output_conflict_strategy=self._output_conflict_strategy(),
             exclude_patterns=exclude_patterns,
             parallel_jobs=self.parallel_jobs_spin.value(),
             init_file_strategy=self.init_strategy_combo.currentData(),
@@ -821,6 +946,10 @@ class PackagerWindow(QMainWindow):
         )
         try:
             result = build_pyd(source, output, python_exe, options=options, log=self._queue_log)
+            self._prepare_output_project_for_uv_sync(source, output)
+            if not self._sync_project_dependencies(python_exe, source, output):
+                self.log_queue.put(('status', '依赖同步失败'))
+                return
             self.log_queue.put(('success', result.message))
             for warning in result.warning_messages:
                 self.log_queue.put(('summary', warning))
@@ -908,6 +1037,7 @@ class PackagerWindow(QMainWindow):
         self.check_python_button.setEnabled(True)
         self.check_msvc_button.setEnabled(True)
         self.install_python_button.setEnabled(True)
+        self.rebuild_env_button.setEnabled(True)
         self.refresh_python_button.setEnabled(True)
         self.progress.setRange(0, 100)
         self.progress.setValue(100)

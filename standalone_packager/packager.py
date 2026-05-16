@@ -44,6 +44,12 @@ DEFAULT_EXCLUDE_PATTERNS = (
 )
 
 
+class OutputConflictStrategy:
+    KEEP = 'keep'
+    CLEAN = 'clean'
+    FAIL_IF_NOT_EMPTY = 'fail_if_not_empty'
+
+
 @dataclass(slots=True)
 class PythonInterpreterInfo:
     label: str
@@ -101,6 +107,7 @@ class BuildRequest:
     include_py_sources: bool = False
     include_non_py_files: bool = True
     clean_output_dir: bool = False
+    output_conflict_strategy: str = OutputConflictStrategy.KEEP
     exclude_patterns: tuple[str, ...] = DEFAULT_EXCLUDE_PATTERNS
     parallel_jobs: int = 0
     init_file_strategy: str = 'preserve'
@@ -124,6 +131,7 @@ class BuildOptions:
     include_py_sources: bool = False
     include_non_py_files: bool = True
     clean_output_dir: bool = False
+    output_conflict_strategy: str = OutputConflictStrategy.KEEP
     exclude_patterns: tuple[str, ...] = DEFAULT_EXCLUDE_PATTERNS
     parallel_jobs: int = 0
     init_file_strategy: str = 'preserve'
@@ -153,7 +161,11 @@ class PydPackager:
         if not source_path.exists():
             raise PackagerError(f'源路径不存在: {source_path}')
 
-        if request.clean_output_dir and output_dir.exists():
+        if request.clean_output_dir:
+            request.output_conflict_strategy = OutputConflictStrategy.CLEAN
+        if output_dir.exists() and request.output_conflict_strategy == OutputConflictStrategy.FAIL_IF_NOT_EMPTY and any(output_dir.iterdir()):
+            raise PackagerError(f'输出目录非空，已按策略停止构建: {output_dir}')
+        if request.output_conflict_strategy == OutputConflictStrategy.CLEAN and output_dir.exists():
             shutil.rmtree(output_dir, ignore_errors=True)
         output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -527,6 +539,8 @@ def precheck_build_request(request: BuildRequest) -> BuildPrecheckResult:
     if not python_executable.exists():
         errors.append(f'Python 不存在: {python_executable}')
     if source_path.exists():
+        if request.output_conflict_strategy not in {OutputConflictStrategy.KEEP, OutputConflictStrategy.CLEAN, OutputConflictStrategy.FAIL_IF_NOT_EMPTY}:
+            errors.append(f'未知输出目录处理策略: {request.output_conflict_strategy}')
         if request.init_file_strategy not in {'preserve', 'empty', 'skip'}:
             errors.append(f'未知 __init__.py 处理策略: {request.init_file_strategy}')
         if source_path.is_file() and source_path.suffix.lower() != '.py':
@@ -571,6 +585,79 @@ def _resolve_parallel_jobs(parallel_jobs: int, module_count: int) -> int:
     if parallel_jobs <= 0:
         return max(1, auto_jobs)
     return max(1, min(parallel_jobs, module_count))
+
+
+def find_project_dependency_files(project_root: str | Path) -> tuple[Path | None, Path | None]:
+    root = Path(project_root).resolve()
+    if root.is_file():
+        root = root.parent
+    pyproject_path = root / 'pyproject.toml'
+    requirements_path = root / 'requirements.txt'
+    return (
+        pyproject_path if pyproject_path.exists() else None,
+        requirements_path if requirements_path.exists() else None,
+    )
+
+
+def load_requirements_file(project_root: str | Path) -> list[str]:
+    root = Path(project_root).resolve()
+    if root.is_file():
+        root = root.parent
+    requirements_path = root / 'requirements.txt'
+    if not requirements_path.exists():
+        return []
+    requirements: list[str] = []
+    for raw_line in requirements_path.read_text(encoding='utf-8', errors='replace').splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith('#'):
+            continue
+        if line.startswith(('-r ', '--requirement ', '-c ', '--constraint ')):
+            continue
+        requirements.append(line)
+    return requirements
+
+
+def sync_project_with_uv(project_root: str | Path, python_executable: str | Path) -> str:
+    root = Path(project_root).resolve()
+    if root.is_file():
+        root = root.parent
+    pyproject_path = root / 'pyproject.toml'
+    if not pyproject_path.exists():
+        raise PackagerError(f'未找到 pyproject.toml: {pyproject_path}')
+    python_path = Path(python_executable).resolve()
+    try:
+        result = subprocess.run(
+            ['uv', 'sync', '--python', str(python_path)],
+            cwd=str(root),
+            capture_output=True,
+            encoding='utf-8',
+            errors='replace',
+        )
+    except FileNotFoundError as exc:
+        raise PackagerError('未找到 uv，请先安装 uv 后再执行 uv sync') from exc
+    output = '\n'.join(part for part in [result.stdout.strip(), result.stderr.strip()] if part)
+    if result.returncode != 0:
+        raise PackagerError(output or f'uv sync 执行失败: {root}')
+    return output or f'uv sync 执行完成: {root}'
+
+
+def install_requirements_with_uv(python_executable: str | Path, requirements: list[str]) -> str:
+    if not requirements:
+        return 'requirements.txt 中没有需要安装的依赖'
+    python_path = Path(python_executable).resolve()
+    try:
+        result = subprocess.run(
+            ['uv', 'pip', 'install', '--python', str(python_path), *requirements],
+            capture_output=True,
+            encoding='utf-8',
+            errors='replace',
+        )
+    except FileNotFoundError as exc:
+        raise PackagerError('未找到 uv，请先安装 uv 后再安装 requirements.txt 依赖') from exc
+    output = '\n'.join(part for part in [result.stdout.strip(), result.stderr.strip()] if part)
+    if result.returncode != 0:
+        raise PackagerError(output or f'安装 requirements.txt 依赖失败: {python_path}')
+    return output or f'已安装 requirements.txt 依赖: {len(requirements)} 个'
 
 
 def load_project_exclude_patterns(project_root: str | Path, base_patterns: tuple[str, ...] = DEFAULT_EXCLUDE_PATTERNS) -> tuple[str, ...]:
@@ -704,6 +791,22 @@ def ensure_build_environment_with_uv(base_python_executable: str | Path, package
         python_executable=python_exe,
         created=created,
     )
+
+
+def rebuild_build_environment_with_uv(base_python_executable: str | Path, packages: tuple[str, ...] = REQUIRED_BUILD_PACKAGES) -> BuildEnvironmentInfo:
+    base_python = Path(base_python_executable).resolve()
+    env_dir = BUILD_ENV_ROOT / _build_env_name_for_python(base_python)
+    if env_dir.exists():
+        shutil.rmtree(env_dir, ignore_errors=True)
+    return ensure_build_environment_with_uv(base_python, packages)
+
+
+def remove_build_environment_for_python(base_python_executable: str | Path) -> Path:
+    base_python = Path(base_python_executable).resolve()
+    env_dir = BUILD_ENV_ROOT / _build_env_name_for_python(base_python)
+    if env_dir.exists():
+        shutil.rmtree(env_dir, ignore_errors=True)
+    return env_dir
 
 
 def install_build_dependencies_with_uv(python_executable: str | Path, packages: tuple[str, ...] = REQUIRED_BUILD_PACKAGES) -> str:
@@ -841,6 +944,7 @@ def build_pyd(source_path: str, output_dir: str, python_executable: str | None =
         include_py_sources=options.include_py_sources,
         include_non_py_files=options.include_non_py_files,
         clean_output_dir=options.clean_output_dir,
+        output_conflict_strategy=options.output_conflict_strategy,
         exclude_patterns=options.exclude_patterns,
         parallel_jobs=options.parallel_jobs,
         init_file_strategy=options.init_file_strategy,
