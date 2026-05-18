@@ -259,7 +259,7 @@ class PydPackager:
 
         runtime_info = None
         if request.runtime_mode != 'none':
-            runtime_info = prepare_portable_runtime(output_dir, python_executable, request.runtime_mode, source_path)
+            runtime_info = prepare_portable_runtime(output_dir, python_executable, request.runtime_mode, source_path, request.entry_files)
             _append_build_log(log_file, f'运行环境模式: {request.runtime_mode}')
             _append_build_log(log_file, f'Python Runtime: {runtime_info.python_runtime_dir}')
             if runtime_info.virtualenv_dir:
@@ -1029,22 +1029,21 @@ def _sync_output_virtualenv(output_dir: Path, venv_python: Path) -> None:
             raise PackagerError(output or f'完整打包 requirements.txt 安装失败: {output_dir}')
 
 
-def _write_runtime_launchers(output_dir: Path, mode: str) -> None:
+def _write_runtime_launchers(output_dir: Path, mode: str, entry_files: tuple[str, ...] = ()) -> None:
+    entry_file = entry_files[0].replace('\\', '/') if entry_files else 'main.py'
     launcher = output_dir / 'launcher.py'
-    if not launcher.exists():
-        launcher.write_text(
-            "from pathlib import Path\n"
-            "import runpy\n"
-            "import sys\n\n"
-            "ROOT = Path(__file__).resolve().parent\n"
-            "sys.path.insert(0, str(ROOT))\n"
-            "entry = ROOT / 'main.py'\n"
-            "if entry.exists():\n"
-            "    runpy.run_path(str(entry), run_name='__main__')\n"
-            "else:\n"
-            "    raise SystemExit('请在 launcher.py 中配置入口模块')\n",
-            encoding='utf-8',
-        )
+    launcher.write_text(
+        "from pathlib import Path\n"
+        "import runpy\n"
+        "import sys\n\n"
+        "ROOT = Path(__file__).resolve().parent\n"
+        "sys.path.insert(0, str(ROOT))\n"
+        f"ENTRY = ROOT / {entry_file!r}\n"
+        "if not ENTRY.exists():\n"
+        "    raise SystemExit(f'入口文件不存在: {ENTRY}')\n"
+        "runpy.run_path(str(ENTRY), run_name='__main__')\n",
+        encoding='utf-8',
+    )
     if mode == 'complete':
         start = "@echo off\r\ncd /d \"%~dp0\"\r\n\".venv\\Scripts\\python.exe\" launcher.py %*\r\n"
     else:
@@ -1058,7 +1057,7 @@ def _write_runtime_launchers(output_dir: Path, mode: str) -> None:
     (output_dir / 'start.bat').write_text(start, encoding='utf-8')
 
 
-def prepare_portable_runtime(output_dir: Path, python_executable: str | Path, mode: str, source_path: Path) -> PortableRuntimeInfo:
+def prepare_portable_runtime(output_dir: Path, python_executable: str | Path, mode: str, source_path: Path, entry_files: tuple[str, ...] = ()) -> PortableRuntimeInfo:
     if mode not in {'complete', 'config'}:
         raise PackagerError(f'未知运行环境模式: {mode}')
     output_dir = output_dir.resolve()
@@ -1075,7 +1074,7 @@ def prepare_portable_runtime(output_dir: Path, python_executable: str | Path, mo
     else:
         uv_executable = _copy_uv_executable(output_dir / 'tools')
         _copy_uv_project_files(source_path, output_dir)
-    _write_runtime_launchers(output_dir, mode)
+    _write_runtime_launchers(output_dir, mode, entry_files)
     return PortableRuntimeInfo(
         mode=mode,
         output_dir=output_dir,

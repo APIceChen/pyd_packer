@@ -36,6 +36,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from pathspec import PathSpec
+from pathspec.patterns.gitwildmatch import GitWildMatchPattern
 
 from standalone_packager.packager import (
     BUILD_ENV_ROOT,
@@ -179,6 +181,88 @@ class BuildPreviewDialog(QDialog):
                     self._nodes[prefix] = node
                 parent = node
             parent.addChild(QTreeWidgetItem([parts[-1], action]))
+
+
+class EntryFileSelectDialog(QDialog):
+    def __init__(self, source_path: Path, exclude_patterns: tuple[str, ...], current_entry: str = '', parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.source_path = source_path.resolve()
+        self.selected_entry = current_entry.strip().replace('\\', '/')
+        self.setWindowTitle('选择入口文件')
+        self.resize(760, 560)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(10)
+
+        hint = QLabel('选择一个 .py 文件作为入口文件。入口文件会保留源码并由 launcher.py 启动。')
+        hint.setObjectName('HintLabel')
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(['文件', '相对路径'])
+        self.tree.setColumnWidth(0, 360)
+        self.tree.itemDoubleClicked.connect(self._accept_item)
+        layout.addWidget(self.tree, 1)
+
+        self._nodes: dict[str, QTreeWidgetItem] = {}
+        self._populate(exclude_patterns)
+        self.tree.expandToDepth(1)
+
+        button_row = QHBoxLayout()
+        button_row.addStretch(1)
+        cancel_button = QPushButton('取消')
+        cancel_button.clicked.connect(self.reject)
+        ok_button = QPushButton('选择')
+        ok_button.clicked.connect(self._accept_current)
+        button_row.addWidget(cancel_button)
+        button_row.addWidget(ok_button)
+        layout.addLayout(button_row)
+
+    def _populate(self, exclude_patterns: tuple[str, ...]) -> None:
+        spec = None
+        if exclude_patterns:
+            spec = PathSpec.from_lines(GitWildMatchPattern, exclude_patterns)
+        for file_path in sorted(self.source_path.rglob('*.py')):
+            relative = file_path.relative_to(self.source_path)
+            relative_posix = relative.as_posix()
+            if spec and any(spec.match_file(candidate) for candidate in (relative_posix,)):
+                continue
+            parent = self.tree.invisibleRootItem()
+            prefix = ''
+            parts = relative.parts
+            for part in parts[:-1]:
+                prefix = f'{prefix}/{part}' if prefix else part
+                node = self._nodes.get(prefix)
+                if node is None:
+                    node = QTreeWidgetItem([part, prefix])
+                    node.setData(0, Qt.UserRole, '')
+                    parent.addChild(node)
+                    self._nodes[prefix] = node
+                parent = node
+            item = QTreeWidgetItem([parts[-1], relative_posix])
+            item.setData(0, Qt.UserRole, relative_posix)
+            parent.addChild(item)
+            if relative_posix == self.selected_entry:
+                self.tree.setCurrentItem(item)
+
+    def _accept_item(self, item: QTreeWidgetItem) -> None:
+        value = item.data(0, Qt.UserRole)
+        if value:
+            self.selected_entry = str(value)
+            self.accept()
+
+    def _accept_current(self) -> None:
+        item = self.tree.currentItem()
+        if item is None:
+            QMessageBox.warning(self, '选择入口文件', '请先选择一个 .py 文件')
+            return
+        value = item.data(0, Qt.UserRole)
+        if not value:
+            QMessageBox.warning(self, '选择入口文件', '请选择具体的 .py 文件，不能选择目录')
+            return
+        self.selected_entry = str(value)
+        self.accept()
 
 
 class PackagerWindow(QMainWindow):
@@ -391,7 +475,9 @@ class PackagerWindow(QMainWindow):
         self.include_non_py_files_check = QCheckBox('复制资源文件')
         self.include_non_py_files_check.setChecked(True)
         self.entry_files_edit = QLineEdit()
-        self.entry_files_edit.setPlaceholderText('目录模式入口文件，如 main.py; app/start.py')
+        self.entry_files_edit.setPlaceholderText('目录模式入口文件，如 main.py')
+        self.entry_select_button = QPushButton('选择入口')
+        self.entry_select_button.clicked.connect(self._select_entry_file)
         checkbox_row2.addWidget(self.include_sources_check)
         checkbox_row2.addWidget(self.include_non_py_files_check)
         checkbox_row2.addStretch(1)
@@ -445,7 +531,13 @@ class PackagerWindow(QMainWindow):
 
         options_layout.addLayout(checkbox_row1)
         options_layout.addLayout(checkbox_row2)
-        options_layout.addWidget(self.entry_files_edit)
+        entry_row = QHBoxLayout()
+        entry_row.setContentsMargins(0, 0, 0, 0)
+        entry_row.setSpacing(8)
+        entry_row.addWidget(QLabel('入口文件:'))
+        entry_row.addWidget(self.entry_files_edit, 1)
+        entry_row.addWidget(self.entry_select_button)
+        options_layout.addLayout(entry_row)
         options_layout.addLayout(settings_row)
         options_layout.addWidget(self.exclude_summary_label)
         options_layout.addWidget(self.runtime_mode_hint_label)
@@ -544,6 +636,27 @@ class PackagerWindow(QMainWindow):
     def _sync_mode(self) -> None:
         mode_text = '文件夹/包 → 批量 .pyd' if self._current_mode() == 'dir' else '单文件 .py → .pyd'
         self.mode_card[1].setText(mode_text)
+        if hasattr(self, 'entry_select_button'):
+            is_dir_mode = self._current_mode() == 'dir'
+            self.entry_select_button.setEnabled(is_dir_mode)
+            self.entry_files_edit.setEnabled(is_dir_mode)
+
+    def _select_entry_file(self) -> None:
+        source = self.source_edit.text().strip()
+        if self._current_mode() != 'dir':
+            QMessageBox.information(self, '选择入口文件', '单文件模式不需要选择入口文件')
+            return
+        if not source:
+            QMessageBox.warning(self, '选择入口文件', '请先选择源路径')
+            return
+        source_path = Path(source).resolve()
+        if not source_path.is_dir():
+            QMessageBox.warning(self, '选择入口文件', '入口文件选择仅支持目录模式')
+            return
+        dialog = EntryFileSelectDialog(source_path, tuple(self.exclude_patterns), self.entry_files_edit.text().strip(), self)
+        if dialog.exec() == QDialog.Accepted:
+            self.entry_files_edit.setText(dialog.selected_entry)
+            self._append_log('info', f'已选择入口文件: {dialog.selected_entry}')
 
     def _sync_runtime_mode_ui(self) -> None:
         if not hasattr(self, 'runtime_mode_combo'):
@@ -688,7 +801,8 @@ class PackagerWindow(QMainWindow):
         raw = self.entry_files_edit.text().strip()
         if not raw:
             return ()
-        return tuple(item.strip().replace('\\', '/') for item in raw.replace(',', ';').split(';') if item.strip())
+        first = raw.replace(',', ';').split(';', 1)[0].strip().replace('\\', '/')
+        return (first,) if first else ()
 
     def _preview_build_files(self) -> None:
         source = self.source_edit.text().strip()
