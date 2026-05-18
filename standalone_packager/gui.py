@@ -367,8 +367,18 @@ class PackagerWindow(QMainWindow):
         self.keep_artifacts_check = QCheckBox('保留构建产物')
         self.requirements_check = QCheckBox('安装 requirements.txt')
         self.requirements_check.setEnabled(False)
-        self.uv_sync_check = QCheckBox('执行 uv sync')
+        self.uv_sync_check = QCheckBox('普通模式执行 uv sync')
+        self.uv_sync_check.setToolTip('仅在“不携带运行环境”时可用；完整打包会自动同步输出 .venv，配置打包由目标机器 bootstrap.bat 同步。')
         self.uv_sync_check.setEnabled(False)
+        self.runtime_mode_combo = QComboBox()
+        self.runtime_mode_combo.addItem('不携带运行环境', 'none')
+        self.runtime_mode_combo.addItem('完整打包：Python + .venv + 依赖', 'complete')
+        self.runtime_mode_combo.addItem('配置打包：Python + uv + 锁文件', 'config')
+        self.runtime_mode_combo.setToolTip('完整打包会复制当前虚拟环境、重写 pyvenv.cfg home 并安装项目依赖；配置打包会复制 Python Runtime、uv.exe、pyproject.toml、uv.lock，在目标机器首次启动时同步。')
+        self.runtime_mode_combo.currentIndexChanged.connect(self._sync_runtime_mode_ui)
+        self.runtime_mode_hint_label = QLabel()
+        self.runtime_mode_hint_label.setObjectName('HintLabel')
+        self.runtime_mode_hint_label.setWordWrap(True)
         checkbox_row1.addWidget(self.clean_output_check)
         checkbox_row1.addWidget(self.keep_artifacts_check)
         checkbox_row1.addWidget(self.requirements_check)
@@ -420,6 +430,10 @@ class PackagerWindow(QMainWindow):
         output_label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         settings_row.addWidget(output_label)
         settings_row.addWidget(self.output_strategy_combo)
+        runtime_label = QLabel('运行环境:')
+        runtime_label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        settings_row.addWidget(runtime_label)
+        settings_row.addWidget(self.runtime_mode_combo)
         settings_row.addStretch(1)
         self.exclude_manage_button = QPushButton('排除规则')
         self.exclude_manage_button.clicked.connect(self._open_exclude_dialog)
@@ -434,8 +448,10 @@ class PackagerWindow(QMainWindow):
         options_layout.addWidget(self.entry_files_edit)
         options_layout.addLayout(settings_row)
         options_layout.addWidget(self.exclude_summary_label)
+        options_layout.addWidget(self.runtime_mode_hint_label)
         options_layout.addStretch(1)
         self._refresh_exclude_summary()
+        self._sync_runtime_mode_ui()
 
         layout.addWidget(basic_group)
         layout.addWidget(options_group)
@@ -528,6 +544,26 @@ class PackagerWindow(QMainWindow):
     def _sync_mode(self) -> None:
         mode_text = '文件夹/包 → 批量 .pyd' if self._current_mode() == 'dir' else '单文件 .py → .pyd'
         self.mode_card[1].setText(mode_text)
+
+    def _sync_runtime_mode_ui(self) -> None:
+        if not hasattr(self, 'runtime_mode_combo'):
+            return
+        mode = self.runtime_mode_combo.currentData()
+        has_pyproject = self.project_pyproject_path is not None
+        if mode == 'none':
+            self.uv_sync_check.setEnabled(has_pyproject)
+            self.uv_sync_check.setToolTip('普通模式下对项目执行 uv sync；仅发现 pyproject.toml 时可用。')
+            self.runtime_mode_hint_label.setText('运行环境：不携带 Python Runtime；目标机器需自行准备兼容 Python 与依赖。')
+        elif mode == 'complete':
+            self.uv_sync_check.setChecked(False)
+            self.uv_sync_check.setEnabled(False)
+            self.uv_sync_check.setToolTip('完整打包会自动同步输出 .venv，不能重复勾选普通模式 uv sync。')
+            self.runtime_mode_hint_label.setText('运行环境：完整打包会复制 Python Runtime 和 .venv，重写 pyvenv.cfg，并在输出 .venv 中安装项目依赖。')
+        else:
+            self.uv_sync_check.setChecked(False)
+            self.uv_sync_check.setEnabled(False)
+            self.uv_sync_check.setToolTip('配置打包由目标机器上的 bootstrap.bat 执行 uv sync。')
+            self.runtime_mode_hint_label.setText('运行环境：配置打包会携带 Python Runtime、uv.exe、pyproject.toml 和 uv.lock，目标机器首次启动时创建 .venv。')
 
     def _load_interpreters(self, initial: bool) -> None:
         try:
@@ -632,10 +668,10 @@ class PackagerWindow(QMainWindow):
         if gitignore_path.exists():
             self._append_log('info', f'已合并项目 .gitignore 规则: {gitignore_path}')
         self.project_pyproject_path, self.project_requirements_path = find_project_dependency_files(project_root)
-        self.uv_sync_check.setEnabled(self.project_pyproject_path is not None)
         self.requirements_check.setEnabled(self.project_requirements_path is not None)
         self.uv_sync_check.setChecked(False)
         self.requirements_check.setChecked(False)
+        self._sync_runtime_mode_ui()
         if self.project_pyproject_path:
             self._append_log('info', f'已发现 pyproject.toml，可选择执行 uv sync: {self.project_pyproject_path}')
         requirements = load_requirements_file(project_root)
@@ -909,7 +945,7 @@ class PackagerWindow(QMainWindow):
         self._append_log('info', f'模式: {self._current_mode()}')
         self._append_log('info', f'排除规则数量: {len(exclude_patterns)}')
         self._append_log('info', f'并行任务数: {self.parallel_jobs_spin.value() or "自动"}')
-        self._append_log('info', f'选项: 输出策略={self.output_strategy_combo.currentText()} 清空输出={self.clean_output_check.isChecked()} uv_sync={self.uv_sync_check.isChecked()} 安装requirements={self.requirements_check.isChecked()} 保留构建产物={self.keep_artifacts_check.isChecked()} 复制源文件={self.include_sources_check.isChecked()} 复制资源文件={self.include_non_py_files_check.isChecked()} __init__.py处理={self.init_strategy_combo.currentText()} 入口文件={"; ".join(self._entry_files()) or "无"}')
+        self._append_log('info', f'选项: 输出策略={self.output_strategy_combo.currentText()} 清空输出={self.clean_output_check.isChecked()} uv_sync={self.uv_sync_check.isChecked()} 安装requirements={self.requirements_check.isChecked()} 保留构建产物={self.keep_artifacts_check.isChecked()} 复制源文件={self.include_sources_check.isChecked()} 复制资源文件={self.include_non_py_files_check.isChecked()} __init__.py处理={self.init_strategy_combo.currentText()} 运行环境={self.runtime_mode_combo.currentText()} 入口文件={"; ".join(self._entry_files()) or "无"}')
 
         thread = threading.Thread(target=self._run_build, args=(source, output, build_python_exe, exclude_patterns), daemon=True)
         thread.start()
@@ -943,6 +979,7 @@ class PackagerWindow(QMainWindow):
             parallel_jobs=self.parallel_jobs_spin.value(),
             init_file_strategy=self.init_strategy_combo.currentData(),
             entry_files=self._entry_files(),
+            runtime_mode=self.runtime_mode_combo.currentData(),
         )
         try:
             result = build_pyd(source, output, python_exe, options=options, log=self._queue_log)
@@ -959,6 +996,13 @@ class PackagerWindow(QMainWindow):
                     self.log_queue.put(('summary_error', message))
             if result.log_file:
                 self.log_queue.put(('success', f'完整构建日志: {result.log_file}'))
+            if result.runtime_info:
+                self.log_queue.put(('success', f'运行环境已生成: {result.runtime_info.output_dir}'))
+                self.log_queue.put(('info', f'Python Runtime: {result.runtime_info.python_runtime_dir}'))
+                if result.runtime_info.virtualenv_dir:
+                    self.log_queue.put(('info', f'虚拟环境: {result.runtime_info.virtualenv_dir}'))
+                if result.runtime_info.uv_executable:
+                    self.log_queue.put(('info', f'uv: {result.runtime_info.uv_executable}'))
             if result.skipped_files:
                 preview = ', '.join(path.name for path in result.skipped_files[:5])
                 if len(result.skipped_files) > 5:

@@ -10,6 +10,7 @@ import sys
 import tempfile
 import textwrap
 import tomllib
+import venv
 from typing import Callable
 
 from pathspec import PathSpec
@@ -99,6 +100,15 @@ class BuildEnvironmentInfo:
 
 
 @dataclass(slots=True)
+class PortableRuntimeInfo:
+    mode: str
+    output_dir: Path
+    python_runtime_dir: Path
+    virtualenv_dir: Path | None
+    uv_executable: Path | None
+
+
+@dataclass(slots=True)
 class BuildRequest:
     source_path: Path
     output_dir: Path
@@ -112,6 +122,7 @@ class BuildRequest:
     parallel_jobs: int = 0
     init_file_strategy: str = 'preserve'
     entry_files: tuple[str, ...] = ()
+    runtime_mode: str = 'none'
 
 
 @dataclass(slots=True)
@@ -123,6 +134,7 @@ class BuildResult:
     warning_messages: list[str]
     error_messages: list[str]
     log_file: Path | None = None
+    runtime_info: PortableRuntimeInfo | None = None
 
 
 @dataclass(slots=True)
@@ -135,6 +147,8 @@ class BuildOptions:
     exclude_patterns: tuple[str, ...] = DEFAULT_EXCLUDE_PATTERNS
     parallel_jobs: int = 0
     init_file_strategy: str = 'preserve'
+    entry_files: tuple[str, ...] = ()
+    runtime_mode: str = 'none'
     entry_files: tuple[str, ...] = ()
 
 
@@ -243,6 +257,16 @@ class PydPackager:
         if request.include_non_py_files:
             self._copy_non_python_files(source_path, output_dir, request.exclude_patterns)
 
+        runtime_info = None
+        if request.runtime_mode != 'none':
+            runtime_info = prepare_portable_runtime(output_dir, python_executable, request.runtime_mode, source_path)
+            _append_build_log(log_file, f'运行环境模式: {request.runtime_mode}')
+            _append_build_log(log_file, f'Python Runtime: {runtime_info.python_runtime_dir}')
+            if runtime_info.virtualenv_dir:
+                _append_build_log(log_file, f'虚拟环境: {runtime_info.virtualenv_dir}')
+            if runtime_info.uv_executable:
+                _append_build_log(log_file, f'uv: {runtime_info.uv_executable}')
+
         built_files = self._collect_built_files(output_dir, source_path, request.include_py_sources, request.include_non_py_files)
         _append_build_log(log_file, f'打包完成，共生成 {len(built_files)} 个文件')
         return BuildResult(
@@ -253,6 +277,7 @@ class PydPackager:
             warning_messages=warning_messages,
             error_messages=error_messages,
             log_file=log_file,
+            runtime_info=runtime_info,
         )
 
     def _collect_module_specs(self, source_path: Path, exclude_patterns: tuple[str, ...], entry_files: tuple[str, ...] = ()) -> list[tuple[str, str]]:
@@ -876,6 +901,190 @@ def _extract_version_from_label(label: str) -> str:
     return label
 
 
+def _find_pyvenv_cfg(start: Path) -> Path | None:
+    current = start.resolve()
+    if current.is_file():
+        current = current.parent
+    for candidate_dir in (current, *current.parents):
+        candidate = candidate_dir / 'pyvenv.cfg'
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def _parse_pyvenv_cfg(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    for raw_line in path.read_text(encoding='utf-8', errors='replace').splitlines():
+        if '=' not in raw_line:
+            continue
+        key, value = raw_line.split('=', 1)
+        values[key.strip().lower()] = value.strip()
+    return values
+
+
+def _base_runtime_dir_for_python(python_executable: str | Path) -> Path:
+    python_path = Path(python_executable).resolve()
+    cfg_path = _find_pyvenv_cfg(python_path)
+    if cfg_path is not None:
+        home = _parse_pyvenv_cfg(cfg_path).get('home')
+        if home:
+            return Path(home).resolve()
+    script = "import sys; from pathlib import Path; print(Path(getattr(sys, '_base_executable', sys.executable)).resolve().parent)"
+    result = subprocess.run(
+        [str(python_path), '-c', script],
+        capture_output=True,
+        encoding='utf-8',
+        errors='replace',
+    )
+    if result.returncode != 0:
+        output = '\n'.join(part for part in [result.stdout.strip(), result.stderr.strip()] if part)
+        raise PackagerError(output or f'无法识别 Python Runtime: {python_path}')
+    return Path(result.stdout.strip()).resolve()
+
+
+def _copy_python_runtime(base_runtime_dir: Path, target_dir: Path) -> None:
+    if not (base_runtime_dir / 'python.exe').exists():
+        raise PackagerError(f'Python Runtime 不完整，未找到 python.exe: {base_runtime_dir}')
+    if target_dir.exists():
+        shutil.rmtree(target_dir, ignore_errors=True)
+    ignore = shutil.ignore_patterns('__pycache__', '*.pyc', '*.pyo')
+    shutil.copytree(base_runtime_dir, target_dir, ignore=ignore)
+
+
+def _copy_current_virtualenv(python_executable: Path, target_venv_dir: Path, runtime_python_dir: Path) -> Path:
+    cfg_path = _find_pyvenv_cfg(python_executable)
+    if cfg_path is None:
+        raise PackagerError(f'当前构建解释器不是虚拟环境，无法复制 .venv: {python_executable}')
+    source_venv_dir = cfg_path.parent
+    if target_venv_dir.exists():
+        shutil.rmtree(target_venv_dir, ignore_errors=True)
+    ignore = shutil.ignore_patterns('__pycache__', '*.pyc', '*.pyo')
+    shutil.copytree(source_venv_dir, target_venv_dir, ignore=ignore)
+    target_cfg = target_venv_dir / 'pyvenv.cfg'
+    if target_cfg.exists():
+        values = _parse_pyvenv_cfg(target_cfg)
+        lines = []
+        written_home = False
+        for raw_line in target_cfg.read_text(encoding='utf-8', errors='replace').splitlines():
+            if raw_line.lower().startswith('home') and '=' in raw_line:
+                lines.append(f'home = {runtime_python_dir.resolve()}')
+                written_home = True
+            else:
+                lines.append(raw_line)
+        if not written_home:
+            lines.insert(0, f'home = {runtime_python_dir.resolve()}')
+        target_cfg.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    return target_venv_dir / 'Scripts' / 'python.exe'
+
+
+def _copy_uv_executable(target_tools_dir: Path) -> Path:
+    uv_path = shutil.which('uv') or shutil.which('uv.exe')
+    if not uv_path:
+        raise PackagerError('未找到 uv，无法生成配置打包产物')
+    target_tools_dir.mkdir(parents=True, exist_ok=True)
+    target = target_tools_dir / 'uv.exe'
+    shutil.copy2(uv_path, target)
+    return target
+
+
+def _copy_uv_project_files(source_path: Path, output_dir: Path) -> None:
+    root = source_path if source_path.is_dir() else source_path.parent
+    for name in ('pyproject.toml', 'uv.lock'):
+        source_file = root / name
+        if source_file.exists():
+            shutil.copy2(source_file, output_dir / name)
+
+
+def _sync_output_virtualenv(output_dir: Path, venv_python: Path) -> None:
+    pyproject_path = output_dir / 'pyproject.toml'
+    requirements_path = output_dir / 'requirements.txt'
+    if pyproject_path.exists():
+        try:
+            result = subprocess.run(
+                ['uv', 'sync', '--python', str(venv_python)],
+                cwd=str(output_dir),
+                capture_output=True,
+                encoding='utf-8',
+                errors='replace',
+            )
+        except FileNotFoundError as exc:
+            raise PackagerError('未找到 uv，无法为完整打包产物安装项目依赖') from exc
+        output = '\n'.join(part for part in [result.stdout.strip(), result.stderr.strip()] if part)
+        if result.returncode != 0:
+            raise PackagerError(output or f'完整打包依赖同步失败: {output_dir}')
+        return
+    if requirements_path.exists():
+        try:
+            result = subprocess.run(
+                ['uv', 'pip', 'install', '--python', str(venv_python), '-r', str(requirements_path)],
+                cwd=str(output_dir),
+                capture_output=True,
+                encoding='utf-8',
+                errors='replace',
+            )
+        except FileNotFoundError as exc:
+            raise PackagerError('未找到 uv，无法为完整打包产物安装 requirements.txt 依赖') from exc
+        output = '\n'.join(part for part in [result.stdout.strip(), result.stderr.strip()] if part)
+        if result.returncode != 0:
+            raise PackagerError(output or f'完整打包 requirements.txt 安装失败: {output_dir}')
+
+
+def _write_runtime_launchers(output_dir: Path, mode: str) -> None:
+    launcher = output_dir / 'launcher.py'
+    if not launcher.exists():
+        launcher.write_text(
+            "from pathlib import Path\n"
+            "import runpy\n"
+            "import sys\n\n"
+            "ROOT = Path(__file__).resolve().parent\n"
+            "sys.path.insert(0, str(ROOT))\n"
+            "entry = ROOT / 'main.py'\n"
+            "if entry.exists():\n"
+            "    runpy.run_path(str(entry), run_name='__main__')\n"
+            "else:\n"
+            "    raise SystemExit('请在 launcher.py 中配置入口模块')\n",
+            encoding='utf-8',
+        )
+    if mode == 'complete':
+        start = "@echo off\r\ncd /d \"%~dp0\"\r\n\".venv\\Scripts\\python.exe\" launcher.py %*\r\n"
+    else:
+        start = "@echo off\r\ncd /d \"%~dp0\"\r\nif not exist \".venv\\Scripts\\python.exe\" call bootstrap.bat\r\n\".venv\\Scripts\\python.exe\" launcher.py %*\r\n"
+        (output_dir / 'bootstrap.bat').write_text(
+            "@echo off\r\n"
+            "cd /d \"%~dp0\"\r\n"
+            "\"runtime\\python\\python.exe\" \"tools\\uv.exe\" sync --python \"runtime\\python\\python.exe\"\r\n",
+            encoding='utf-8',
+        )
+    (output_dir / 'start.bat').write_text(start, encoding='utf-8')
+
+
+def prepare_portable_runtime(output_dir: Path, python_executable: str | Path, mode: str, source_path: Path) -> PortableRuntimeInfo:
+    if mode not in {'complete', 'config'}:
+        raise PackagerError(f'未知运行环境模式: {mode}')
+    output_dir = output_dir.resolve()
+    runtime_python_dir = output_dir / 'runtime' / 'python'
+    base_runtime_dir = _base_runtime_dir_for_python(python_executable)
+    _copy_python_runtime(base_runtime_dir, runtime_python_dir)
+    uv_executable = None
+    virtualenv_dir = None
+    if mode == 'complete':
+        virtualenv_dir = output_dir / '.venv'
+        venv_python = _copy_current_virtualenv(Path(python_executable), virtualenv_dir, runtime_python_dir)
+        _copy_uv_project_files(source_path, output_dir)
+        _sync_output_virtualenv(output_dir, venv_python)
+    else:
+        uv_executable = _copy_uv_executable(output_dir / 'tools')
+        _copy_uv_project_files(source_path, output_dir)
+    _write_runtime_launchers(output_dir, mode)
+    return PortableRuntimeInfo(
+        mode=mode,
+        output_dir=output_dir,
+        python_runtime_dir=runtime_python_dir,
+        virtualenv_dir=virtualenv_dir,
+        uv_executable=uv_executable,
+    )
+
+
 def handle_python_package_markers(source_path: Path, output_dir: Path, exclude_patterns: tuple[str, ...] = DEFAULT_EXCLUDE_PATTERNS, strategy: str = 'preserve') -> None:
     if strategy == 'skip':
         return
@@ -949,5 +1158,6 @@ def build_pyd(source_path: str, output_dir: str, python_executable: str | None =
         parallel_jobs=options.parallel_jobs,
         init_file_strategy=options.init_file_strategy,
         entry_files=options.entry_files,
+        runtime_mode=options.runtime_mode,
     )
     return PydPackager().build(request, log=log)
