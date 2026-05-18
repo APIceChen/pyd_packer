@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 from pathlib import Path
+import argparse
+import contextlib
+import io
 import os
 import queue
+import shlex
 import sys
 import threading
 import time
@@ -612,7 +616,28 @@ class PackagerWindow(QMainWindow):
         self.log_edit.setFont(QFont('Consolas', 10))
         log_layout.addWidget(self.log_edit, 1)
 
+        cli_group = QGroupBox('命令行执行')
+        cli_layout = QVBoxLayout(cli_group)
+        cli_layout.setSpacing(8)
+        cli_hint = QLabel('可输入命令行参数，例如：build --source app --output dist --runtime complete --entry main.py；输入 --help 查看命令指南。')
+        cli_hint.setObjectName('HintLabel')
+        cli_hint.setWordWrap(True)
+        cli_layout.addWidget(cli_hint)
+        cli_row = QHBoxLayout()
+        self.cli_command_edit = QLineEdit()
+        self.cli_command_edit.setPlaceholderText('build --source <路径> --output <路径> --runtime complete --entry main.py')
+        self.cli_command_edit.returnPressed.connect(self._execute_cli_command)
+        self.cli_run_button = QPushButton('执行命令')
+        self.cli_run_button.clicked.connect(self._execute_cli_command)
+        self.cli_help_button = QPushButton('命令指南')
+        self.cli_help_button.clicked.connect(self._show_cli_help)
+        cli_row.addWidget(self.cli_command_edit, 1)
+        cli_row.addWidget(self.cli_run_button)
+        cli_row.addWidget(self.cli_help_button)
+        cli_layout.addLayout(cli_row)
+
         layout.addWidget(log_group, 1)
+        layout.addWidget(cli_group)
         return panel
 
     def _path_row(self, line_edit: QLineEdit, callback) -> QWidget:
@@ -629,6 +654,115 @@ class PackagerWindow(QMainWindow):
 
     def _default_python(self) -> str:
         return sys.executable
+
+    def _show_cli_help(self) -> None:
+        self.cli_command_edit.setText('--help')
+        self._execute_cli_command()
+
+    def _quote_cli_value(self, value: str) -> str:
+        value = value.strip()
+        if not value:
+            return '""'
+        escaped = value.replace('"', '\\"')
+        return f'"{escaped}"'
+
+    def _set_cli_command(self, command: str, source: str = '按钮') -> None:
+        self.cli_command_edit.setText(command)
+        self._append_log('info', f'{source}已生成命令: standalone-packager {command}')
+
+    def _current_build_cli_command(self) -> str:
+        parts = [
+            'build',
+            '--source', self._quote_cli_value(self.source_edit.text()),
+            '--output', self._quote_cli_value(self.output_edit.text()),
+            '--python', self._quote_cli_value(self.python_path_edit.text()),
+            '--runtime', str(self.runtime_mode_combo.currentData()),
+            '--init-strategy', str(self.init_strategy_combo.currentData()),
+            '--output-strategy', str(self._output_conflict_strategy()),
+            '--parallel', str(self.parallel_jobs_spin.value()),
+        ]
+        entry_files = self._entry_files()
+        if entry_files:
+            parts.extend(['--entry', self._quote_cli_value(entry_files[0])])
+        if self.include_sources_check.isChecked():
+            parts.append('--include-sources')
+        if not self.include_non_py_files_check.isChecked():
+            parts.append('--no-resources')
+        if self.clean_output_check.isChecked():
+            parts.append('--clean')
+        default_set = set(DEFAULT_EXCLUDE_PATTERNS)
+        for pattern in self.exclude_patterns:
+            if pattern not in default_set:
+                parts.extend(['--exclude', self._quote_cli_value(pattern)])
+        return ' '.join(parts)
+
+    def _current_preview_cli_command(self) -> str:
+        parts = ['preview', '--source', self._quote_cli_value(self.source_edit.text())]
+        entry_files = self._entry_files()
+        if entry_files:
+            parts.extend(['--entry', self._quote_cli_value(entry_files[0])])
+        if not self.include_non_py_files_check.isChecked():
+            parts.append('--no-resources')
+        return ' '.join(parts)
+
+    def _current_check_cli_command(self) -> str:
+        return f'check --python {self._quote_cli_value(self.python_path_edit.text())}'
+
+    def _highlight_cli_action(self, command: str) -> None:
+        try:
+            argv = shlex.split(command, posix=False)
+        except ValueError:
+            return
+        if not argv:
+            return
+        action_map = {
+            'build': self.build_button,
+            'preview': self.preview_button,
+            'check': self.check_python_button,
+            'msvc-check': self.check_msvc_button,
+        }
+        button = action_map.get(argv[0])
+        if button is None:
+            return
+        old_style = button.styleSheet()
+        button.setStyleSheet('font-weight: bold; border: 2px solid #2f80ed;')
+        QTimer.singleShot(1200, lambda: button.setStyleSheet(old_style))
+        self._append_log('info', f'命令匹配到界面操作: {button.text()}')
+
+    def _execute_cli_command(self) -> None:
+        command = self.cli_command_edit.text().strip()
+        if not command:
+            QMessageBox.information(self, '命令行执行', '请输入命令行参数')
+            return
+        try:
+            argv = shlex.split(command, posix=False)
+        except ValueError as exc:
+            QMessageBox.warning(self, '命令解析失败', str(exc))
+            return
+        self._append_log('info', f'$ standalone-packager {command}')
+        self._highlight_cli_action(command)
+        thread = threading.Thread(target=self._run_cli_command, args=(argv,), daemon=True)
+        thread.start()
+
+    def _run_cli_command(self, argv: list[str]) -> None:
+        from standalone_packager.cli import main as cli_main
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                exit_code = cli_main(argv)
+        except SystemExit as exc:
+            exit_code = int(exc.code or 0) if isinstance(exc.code, int) else 1
+        except Exception as exc:
+            exit_code = 1
+            stderr.write(f'{type(exc).__name__}: {exc}\n')
+        for line in stdout.getvalue().splitlines():
+            self.log_queue.put(('info', line))
+        for line in stderr.getvalue().splitlines():
+            self.log_queue.put(('error', line))
+        level = 'success' if exit_code == 0 else 'error'
+        self.log_queue.put((level, f'命令退出码: {exit_code}'))
 
     def _current_mode(self) -> str:
         return 'dir' if self.dir_mode_radio.isChecked() else 'file'
@@ -805,6 +939,7 @@ class PackagerWindow(QMainWindow):
         return (first,) if first else ()
 
     def _preview_build_files(self) -> None:
+        self._set_cli_command(self._current_preview_cli_command(), '预览文件按钮')
         source = self.source_edit.text().strip()
         if not source:
             QMessageBox.critical(self, '错误', '请先选择源路径')
@@ -825,6 +960,7 @@ class PackagerWindow(QMainWindow):
         dialog.exec()
 
     def _check_selected_python_dependencies(self) -> None:
+        self._set_cli_command(self._current_check_cli_command(), '检查依赖按钮')
         python_exe = self.python_path_edit.text().strip()
         if not python_exe:
             QMessageBox.critical(self, '错误', '请先选择 Python 解释器')
@@ -891,6 +1027,7 @@ class PackagerWindow(QMainWindow):
         return True
 
     def _check_msvc_environment(self) -> None:
+        self._set_cli_command('msvc-check', '检查 MSVC 按钮')
         result = check_msvc_environment()
         if result.available:
             self._append_log('success', f'MSVC 编译环境可用: {result.cl_path}')
@@ -978,6 +1115,7 @@ class PackagerWindow(QMainWindow):
             self.python_source_label.setText(f'{source} | 直接环境模式 | 依赖完整')
 
     def _start_build(self) -> None:
+        self._set_cli_command(self._current_build_cli_command(), '开始打包按钮')
         if self._is_building:
             return
         source = self.source_edit.text().strip()

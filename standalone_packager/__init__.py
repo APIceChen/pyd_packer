@@ -1,5 +1,5 @@
 from standalone_packager.gui import run_app
-from standalone_packager.main import main
+from standalone_packager.cli import main
 from standalone_packager.packager import (
     BUILD_ENV_ROOT,
     BuildEnvironmentInfo,

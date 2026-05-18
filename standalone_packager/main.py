@@ -1,8 +1,4 @@
-from standalone_packager.gui import run_app
-
-
-def main() -> int:
-    return run_app()
+from standalone_packager.cli import main
 
 
 if __name__ == '__main__':
