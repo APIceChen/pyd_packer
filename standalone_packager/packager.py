@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -123,6 +124,12 @@ class BuildRequest:
     init_file_strategy: str = 'preserve'
     entry_files: tuple[str, ...] = ()
     runtime_mode: str = 'none'
+    launcher_mode: str = 'script'
+    fastapi_app: str = 'main:app'
+    fastapi_host: str = '0.0.0.0'
+    fastapi_port: int = 8000
+    fastapi_reload: bool = False
+    fastapi_extra_args: tuple[str, ...] = ()
 
 
 @dataclass(slots=True)
@@ -134,10 +141,6 @@ class BuildResult:
     warning_messages: list[str]
     error_messages: list[str]
     log_file: Path | None = None
-    runtime_info: PortableRuntimeInfo | None = None
-
-
-@dataclass(slots=True)
 class BuildOptions:
     keep_build_artifacts: bool = False
     include_py_sources: bool = False
@@ -148,6 +151,13 @@ class BuildOptions:
     parallel_jobs: int = 0
     init_file_strategy: str = 'preserve'
     entry_files: tuple[str, ...] = ()
+    runtime_mode: str = 'none'
+    launcher_mode: str = 'script'
+    fastapi_app: str = 'main:app'
+    fastapi_host: str = '0.0.0.0'
+    fastapi_port: int = 8000
+    fastapi_reload: bool = False
+    fastapi_extra_args: tuple[str, ...] = ()
     runtime_mode: str = 'none'
     entry_files: tuple[str, ...] = ()
 
@@ -259,8 +269,28 @@ class PydPackager:
 
         runtime_info = None
         if request.runtime_mode != 'none':
-            runtime_info = prepare_portable_runtime(output_dir, python_executable, request.runtime_mode, source_path, request.entry_files)
+            runtime_info = prepare_portable_runtime(
+                output_dir,
+                python_executable,
+                request.runtime_mode,
+                source_path,
+                request.entry_files,
+                request.launcher_mode,
+                request.fastapi_app,
+                request.fastapi_host,
+                request.fastapi_port,
+                request.fastapi_reload,
+                request.fastapi_extra_args,
+            )
             _append_build_log(log_file, f'运行环境模式: {request.runtime_mode}')
+            _append_build_log(log_file, f'启动方式: {request.launcher_mode}')
+            if request.launcher_mode == 'fastapi':
+                _append_build_log(log_file, f'FastAPI 应用: {request.fastapi_app}')
+                _append_build_log(log_file, f'FastAPI 地址: {request.fastapi_host}:{request.fastapi_port}')
+                if request.fastapi_reload:
+                    _append_build_log(log_file, 'FastAPI reload: True')
+                if request.fastapi_extra_args:
+                    _append_build_log(log_file, f'FastAPI 额外参数: {" ".join(request.fastapi_extra_args)}')
             _append_build_log(log_file, f'Python Runtime: {runtime_info.python_runtime_dir}')
             if runtime_info.virtualenv_dir:
                 _append_build_log(log_file, f'虚拟环境: {runtime_info.virtualenv_dir}')
@@ -581,6 +611,13 @@ def precheck_build_request(request: BuildRequest) -> BuildPrecheckResult:
             warnings.append('源目录位于输出目录内部，清空输出目录时可能误删源文件；请谨慎使用“清空输出目录”')
         except ValueError:
             pass
+
+    if request.launcher_mode not in {'script', 'fastapi'}:
+        errors.append(f'未知启动方式: {request.launcher_mode}')
+    if request.fastapi_port < 1 or request.fastapi_port > 65535:
+        errors.append(f'FastAPI 端口无效: {request.fastapi_port}')
+    if request.launcher_mode == 'fastapi' and ':' not in request.fastapi_app:
+        warnings.append('FastAPI 应用建议使用 module:app 格式，例如 main:app')
 
     msvc = check_msvc_environment()
     if not msvc.available:
@@ -1029,35 +1066,76 @@ def _sync_output_virtualenv(output_dir: Path, venv_python: Path) -> None:
             raise PackagerError(output or f'完整打包 requirements.txt 安装失败: {output_dir}')
 
 
-def _write_runtime_launchers(output_dir: Path, mode: str, entry_files: tuple[str, ...] = ()) -> None:
+def _write_runtime_launchers(
+    output_dir: Path,
+    mode: str,
+    entry_files: tuple[str, ...] = (),
+    launcher_mode: str = 'script',
+    fastapi_app: str = 'main:app',
+    fastapi_host: str = '0.0.0.0',
+    fastapi_port: int = 8000,
+    fastapi_reload: bool = False,
+    fastapi_extra_args: tuple[str, ...] = (),
+) -> None:
     entry_file = entry_files[0].replace('\\', '/') if entry_files else 'main.py'
     launcher = output_dir / 'launcher.py'
-    launcher.write_text(
-        "from pathlib import Path\n"
-        "import runpy\n"
-        "import sys\n\n"
-        "ROOT = Path(__file__).resolve().parent\n"
-        "sys.path.insert(0, str(ROOT))\n"
-        f"ENTRY = ROOT / {entry_file!r}\n"
-        "if not ENTRY.exists():\n"
-        "    raise SystemExit(f'入口文件不存在: {ENTRY}')\n"
-        "runpy.run_path(str(ENTRY), run_name='__main__')\n",
-        encoding='utf-8',
-    )
-    if mode == 'complete':
-        start = "@echo off\r\ncd /d \"%~dp0\"\r\n\".venv\\Scripts\\python.exe\" launcher.py %*\r\n"
+    if launcher_mode == 'fastapi':
+        extra_args = list(fastapi_extra_args)
+        if fastapi_reload and '--reload' not in extra_args:
+            extra_args.append('--reload')
+        launcher.write_text(
+            "from pathlib import Path\n"
+            "import subprocess\n"
+            "import sys\n\n"
+            "ROOT = Path(__file__).resolve().parent\n"
+            "sys.path.insert(0, str(ROOT))\n"
+            f"APP = {fastapi_app!r}\n"
+            f"HOST = {fastapi_host!r}\n"
+            f"PORT = {int(fastapi_port)!r}\n"
+            f"EXTRA_ARGS = {extra_args!r}\n\n"
+            "command = [sys.executable, '-m', 'uvicorn', APP, '--host', HOST, '--port', str(PORT), *EXTRA_ARGS, *sys.argv[1:]]\n"
+            "raise SystemExit(subprocess.call(command, cwd=str(ROOT)))\n",
+            encoding='utf-8',
+        )
     else:
-        start = "@echo off\r\ncd /d \"%~dp0\"\r\nif not exist \".venv\\Scripts\\python.exe\" call bootstrap.bat\r\n\".venv\\Scripts\\python.exe\" launcher.py %*\r\n"
+        launcher.write_text(
+            "from pathlib import Path\n"
+            "import runpy\n"
+            "import sys\n\n"
+            "ROOT = Path(__file__).resolve().parent\n"
+            "sys.path.insert(0, str(ROOT))\n"
+            f"ENTRY = ROOT / {entry_file!r}\n"
+            "if not ENTRY.exists():\n"
+            "    raise SystemExit(f'入口文件不存在: {ENTRY}')\n"
+            "runpy.run_path(str(ENTRY), run_name='__main__')\n",
+            encoding='utf-8',
+        )
+    if mode == 'complete':
+        start = "@echo off\r\nchcp 65001 >nul\r\ncd /d \"%~dp0\"\r\n\".venv\\Scripts\\python.exe\" launcher.py %*\r\n"
+    else:
+        start = "@echo off\r\nchcp 65001 >nul\r\ncd /d \"%~dp0\"\r\nif not exist \".venv\\Scripts\\python.exe\" call bootstrap.bat\r\n\".venv\\Scripts\\python.exe\" launcher.py %*\r\n"
         (output_dir / 'bootstrap.bat').write_text(
             "@echo off\r\n"
+            "chcp 65001 >nul\r\n"
             "cd /d \"%~dp0\"\r\n"
             "\"runtime\\python\\python.exe\" \"tools\\uv.exe\" sync --python \"runtime\\python\\python.exe\"\r\n",
             encoding='utf-8',
         )
     (output_dir / 'start.bat').write_text(start, encoding='utf-8')
 
-
-def prepare_portable_runtime(output_dir: Path, python_executable: str | Path, mode: str, source_path: Path, entry_files: tuple[str, ...] = ()) -> PortableRuntimeInfo:
+def prepare_portable_runtime(
+    output_dir: Path,
+    python_executable: str | Path,
+    mode: str,
+    source_path: Path,
+    entry_files: tuple[str, ...] = (),
+    launcher_mode: str = 'script',
+    fastapi_app: str = 'main:app',
+    fastapi_host: str = '0.0.0.0',
+    fastapi_port: int = 8000,
+    fastapi_reload: bool = False,
+    fastapi_extra_args: tuple[str, ...] = (),
+) -> PortableRuntimeInfo:
     if mode not in {'complete', 'config'}:
         raise PackagerError(f'未知运行环境模式: {mode}')
     output_dir = output_dir.resolve()
@@ -1074,7 +1152,17 @@ def prepare_portable_runtime(output_dir: Path, python_executable: str | Path, mo
     else:
         uv_executable = _copy_uv_executable(output_dir / 'tools')
         _copy_uv_project_files(source_path, output_dir)
-    _write_runtime_launchers(output_dir, mode, entry_files)
+    _write_runtime_launchers(
+        output_dir,
+        mode,
+        entry_files,
+        launcher_mode,
+        fastapi_app,
+        fastapi_host,
+        fastapi_port,
+        fastapi_reload,
+        fastapi_extra_args,
+    )
     return PortableRuntimeInfo(
         mode=mode,
         output_dir=output_dir,
@@ -1142,6 +1230,36 @@ def preview_build_files(source_path: str | Path, exclude_patterns: tuple[str, ..
     return BuildPreviewResult(module_files=module_files, resource_files=resource_files, skipped_files=list(packager._skipped_files))
 
 
+def detect_fastapi_app(source_path: str | Path) -> str | None:
+    source = Path(source_path).resolve()
+    root = source if source.is_dir() else source.parent
+    candidates = [source] if source.is_file() else [root / 'main.py', root / 'app' / 'main.py', *root.rglob('*.py')]
+    seen: set[Path] = set()
+    for file_path in candidates:
+        if file_path in seen or not file_path.is_file() or file_path.suffix.lower() != '.py':
+            continue
+        seen.add(file_path)
+        try:
+            text = file_path.read_text(encoding='utf-8', errors='replace')
+        except OSError:
+            continue
+        if 'FastAPI' not in text:
+            continue
+        match = re.search(r'(?m)^\s*([A-Za-z_]\w*)\s*=\s*FastAPI\s*\(', text)
+        if not match:
+            continue
+        app_name = match.group(1)
+        try:
+            relative = file_path.relative_to(root).with_suffix('')
+        except ValueError:
+            continue
+        module = '.'.join(relative.parts)
+        if module == '__init__':
+            module = root.name
+        return f'{module}:{app_name}'
+    return None
+
+
 def build_pyd(source_path: str, output_dir: str, python_executable: str | None = None, options: BuildOptions | None = None, log: LogCallback | None = None) -> BuildResult:
     options = options or BuildOptions()
     request = BuildRequest(
@@ -1158,5 +1276,11 @@ def build_pyd(source_path: str, output_dir: str, python_executable: str | None =
         init_file_strategy=options.init_file_strategy,
         entry_files=options.entry_files,
         runtime_mode=options.runtime_mode,
+        launcher_mode=options.launcher_mode,
+        fastapi_app=options.fastapi_app,
+        fastapi_host=options.fastapi_host,
+        fastapi_port=options.fastapi_port,
+        fastapi_reload=options.fastapi_reload,
+        fastapi_extra_args=options.fastapi_extra_args,
     )
     return PydPackager().build(request, log=log)
