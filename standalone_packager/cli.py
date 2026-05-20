@@ -32,6 +32,12 @@ def build_parser() -> argparse.ArgumentParser:
     build_cmd.add_argument('--output', '-o', required=True, help='输出目录')
     build_cmd.add_argument('--python', '-p', default=sys.executable, help='用于构建的 Python 解释器，默认使用当前解释器')
     build_cmd.add_argument('--runtime', choices=('none', 'complete', 'config'), default='none', help='运行环境模式：none 不携带；complete 完整打包；config 配置打包')
+    build_cmd.add_argument('--launcher-mode', choices=('script', 'fastapi'), default='script', help='启动方式：script 普通 Python 入口；fastapi 使用 uvicorn 启动')
+    build_cmd.add_argument('--fastapi-app', default='main:app', help='FastAPI/Uvicorn 应用对象，例如 main:app 或 app.main:app')
+    build_cmd.add_argument('--host', default='0.0.0.0', help='FastAPI/Uvicorn 监听地址')
+    build_cmd.add_argument('--port', type=int, default=8000, help='FastAPI/Uvicorn 监听端口')
+    build_cmd.add_argument('--reload', action='store_true', help='FastAPI/Uvicorn 启用 reload')
+    build_cmd.add_argument('--uvicorn-arg', action='append', default=[], help='追加 uvicorn 参数，可重复传入，例如 --uvicorn-arg --workers=2')
     build_cmd.add_argument('--entry', default='', help='目录模式入口文件，如 main.py')
     build_cmd.add_argument('--include-sources', action='store_true', help='复制 .py 源文件')
     build_cmd.add_argument('--no-resources', action='store_true', help='不复制非 Python 资源文件')
@@ -112,6 +118,12 @@ def _cmd_build(args: argparse.Namespace) -> int:
         init_file_strategy=args.init_strategy,
         entry_files=_entry_tuple(args.entry),
         runtime_mode=args.runtime,
+        launcher_mode=args.launcher_mode,
+        fastapi_app=args.fastapi_app,
+        fastapi_host=args.host,
+        fastapi_port=args.port,
+        fastapi_reload=args.reload,
+        fastapi_extra_args=tuple(args.uvicorn_arg),
     )
 
     def log(level: str, message: str) -> None:
@@ -128,6 +140,9 @@ def _cmd_build(args: argparse.Namespace) -> int:
             print(f'虚拟环境: {result.runtime_info.virtualenv_dir}')
         if result.runtime_info.uv_executable:
             print(f'uv: {result.runtime_info.uv_executable}')
+    if args.launcher_mode == 'fastapi':
+        extra = ' '.join(args.uvicorn_arg)
+        print(f'FastAPI 启动: uvicorn {args.fastapi_app} --host {args.host} --port {args.port}{" --reload" if args.reload else ""}{(" " + extra) if extra else ""}')
     return 0
 
 

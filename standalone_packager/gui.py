@@ -12,7 +12,7 @@ import threading
 import time
 
 from PySide6.QtCore import QTimer, Qt
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -54,6 +54,7 @@ from standalone_packager.packager import (
     build_pyd,
     check_build_dependencies,
     check_msvc_environment,
+    detect_fastapi_app,
     discover_uv_python_interpreters,
     ensure_build_environment_with_uv,
     find_project_dependency_files,
@@ -69,12 +70,13 @@ from standalone_packager.packager import (
 
 
 class ExcludePatternsDialog(QDialog):
-    def __init__(self, patterns: list[str], default_patterns: list[str], project_patterns: list[str], parent: QWidget | None = None) -> None:
+    def __init__(self, patterns: list[str], default_patterns: list[str], project_patterns: list[str], source_path: Path | None = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.default_patterns = list(default_patterns)
         self.project_patterns = list(project_patterns)
+        self.source_path = source_path
         self.setWindowTitle('排除规则管理')
-        self.resize(840, 580)
+        self.resize(880, 620)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 14, 14, 14)
         layout.setSpacing(10)
@@ -96,6 +98,19 @@ class ExcludePatternsDialog(QDialog):
         self.editor.textChanged.connect(self._refresh_summary)
         layout.addWidget(self.editor, 1)
 
+        select_row = QHBoxLayout()
+        select_row.setSpacing(8)
+        self.select_exclude_button = QPushButton('可视化选择文件/目录')
+        self.select_exclude_button.setToolTip('从源路径树形选择需要排除的文件或目录，自动生成排除规则')
+        if source_path and source_path.is_dir():
+            self.select_exclude_button.clicked.connect(self._select_exclude_paths)
+        else:
+            self.select_exclude_button.setEnabled(False)
+            self.select_exclude_button.setToolTip('请先选择源路径')
+        select_row.addWidget(self.select_exclude_button)
+        select_row.addStretch(1)
+        layout.addLayout(select_row)
+
         button_row = QHBoxLayout()
         self.reset_button = QPushButton('恢复默认规则')
         self.reset_button.clicked.connect(self._reset_defaults)
@@ -109,6 +124,33 @@ class ExcludePatternsDialog(QDialog):
         button_row.addWidget(self.save_button)
         layout.addLayout(button_row)
         self._refresh_summary()
+
+    def _select_exclude_paths(self) -> None:
+        if not self.source_path or not self.source_path.is_dir():
+            QMessageBox.warning(self, '选择排除文件/目录', '源路径无效')
+            return
+        current_patterns = tuple(self.patterns())
+        dialog = ExcludePathSelectDialog(self.source_path, current_patterns, self)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        added = 0
+        removed = 0
+        for pattern in dialog.selected_patterns:
+            if pattern.startswith('!'):
+                remove_pattern = pattern[1:]
+                existing = self.patterns()
+                if remove_pattern in existing:
+                    text = self.editor.toPlainText()
+                    lines = [line for line in text.splitlines() if line.strip() != remove_pattern]
+                    self.editor.setPlainText('\n'.join(lines))
+                    removed += 1
+            else:
+                existing = self.patterns()
+                if pattern not in existing:
+                    self.editor.appendPlainText(pattern)
+                    added += 1
+        if added > 0 or removed > 0:
+            self._refresh_summary()
 
     def _reset_defaults(self) -> None:
         self.editor.setPlainText('\n'.join(self.default_patterns))
@@ -127,6 +169,81 @@ class ExcludePatternsDialog(QDialog):
 
     def patterns(self) -> list[str]:
         return [line.strip() for line in self.editor.toPlainText().splitlines() if line.strip()]
+
+
+class FastAPIConfigDialog(QDialog):
+    def __init__(self, app: str = 'main:app', host: str = '0.0.0.0', port: int = 8000, reload: bool = False, extra_args: str = '', parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle('FastAPI / Uvicorn 启动配置')
+        self.resize(520, 320)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 18, 18, 18)
+        layout.setSpacing(14)
+
+        hint = QLabel('配置使用 python -m uvicorn 启动 FastAPI 应用的参数。\n应用格式为 module:attribute，如 main:app 或 app.main:app。')
+        hint.setObjectName('HintLabel')
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        form = QFormLayout()
+        form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        form.setHorizontalSpacing(12)
+        form.setVerticalSpacing(10)
+
+        self.app_edit = QLineEdit(app)
+        self.app_edit.setPlaceholderText('main:app 或 app.main:app')
+        form.addRow('应用:', self.app_edit)
+
+        host_port_row = QHBoxLayout()
+        host_port_row.setSpacing(8)
+        self.host_edit = QLineEdit(host)
+        self.host_edit.setMaximumWidth(140)
+        self.host_edit.setPlaceholderText('0.0.0.0')
+        self.port_spin = QSpinBox()
+        self.port_spin.setRange(1, 65535)
+        self.port_spin.setValue(port)
+        self.port_spin.setMaximumWidth(100)
+        host_port_row.addWidget(QLabel('Host:'))
+        host_port_row.addWidget(self.host_edit)
+        host_port_row.addWidget(QLabel('Port:'))
+        host_port_row.addWidget(self.port_spin)
+        host_port_row.addStretch(1)
+        form.addRow('监听地址:', host_port_row)
+
+        options_row = QHBoxLayout()
+        options_row.setSpacing(16)
+        self.reload_check = QCheckBox('启用 reload')
+        self.reload_check.setChecked(reload)
+        options_row.addWidget(self.reload_check)
+        options_row.addStretch(1)
+        form.addRow('选项:', options_row)
+
+        self.extra_args_edit = QLineEdit(extra_args)
+        self.extra_args_edit.setPlaceholderText('额外 uvicorn 参数，如 --workers 2')
+        form.addRow('额外参数:', self.extra_args_edit)
+
+        layout.addLayout(form)
+
+        button_row = QHBoxLayout()
+        button_row.addStretch(1)
+        cancel_button = QPushButton('取消')
+        cancel_button.clicked.connect(self.reject)
+        ok_button = QPushButton('确定')
+        ok_button.clicked.connect(self.accept)
+        ok_button.setDefault(True)
+        button_row.addWidget(cancel_button)
+        button_row.addWidget(ok_button)
+        layout.addLayout(button_row)
+
+    @property
+    def config(self) -> dict:
+        return {
+            'app': self.app_edit.text().strip() or 'main:app',
+            'host': self.host_edit.text().strip() or '0.0.0.0',
+            'port': self.port_spin.value(),
+            'reload': self.reload_check.isChecked(),
+            'extra_args': self.extra_args_edit.text().strip(),
+        }
 
 
 class BuildPreviewDialog(QDialog):
@@ -185,6 +302,139 @@ class BuildPreviewDialog(QDialog):
                     self._nodes[prefix] = node
                 parent = node
             parent.addChild(QTreeWidgetItem([parts[-1], action]))
+
+
+class ExcludePathSelectDialog(QDialog):
+    def __init__(self, source_path: Path, exclude_patterns: tuple[str, ...], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.source_path = source_path.resolve()
+        self.selected_patterns: list[str] = []
+        self.existing_matched: set[str] = set()
+        self.setWindowTitle('选择排除文件/目录')
+        self.resize(820, 600)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(10)
+
+        hint = QLabel('勾选需要排除的文件或目录。\n☑ 已勾选项表示当前已被排除规则匹配，取消勾选可移除对应规则；☐ 未勾选表示未排除，勾选后加入排除列表。')
+        hint.setObjectName('HintLabel')
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(['文件/目录', '排除规则', '状态'])
+        self.tree.setColumnWidth(0, 320)
+        self.tree.setColumnWidth(1, 200)
+        self.tree.setColumnWidth(2, 80)
+        self.tree.setAlternatingRowColors(True)
+        layout.addWidget(self.tree, 1)
+
+        self.matched_count_label = QLabel()
+        self.matched_count_label.setObjectName('HintLabel')
+        layout.addWidget(self.matched_count_label)
+
+        self._populate(exclude_patterns)
+        self.tree.expandToDepth(1)
+        self._update_matched_count()
+
+        button_row = QHBoxLayout()
+        button_row.addStretch(1)
+        cancel_button = QPushButton('取消')
+        cancel_button.clicked.connect(self.reject)
+        ok_button = QPushButton('确认选择')
+        ok_button.clicked.connect(self._accept_selection)
+        button_row.addWidget(cancel_button)
+        button_row.addWidget(ok_button)
+        layout.addLayout(button_row)
+
+    def _populate(self, exclude_patterns: tuple[str, ...]) -> None:
+        spec = PathSpec.from_lines(GitWildMatchPattern, exclude_patterns) if exclude_patterns else None
+        self._add_path(self.source_path, self.tree.invisibleRootItem(), spec)
+
+    def _is_matched_by_pattern(self, path: Path, spec: PathSpec | None) -> bool:
+        if not spec:
+            return False
+        try:
+            relative = path.relative_to(self.source_path)
+            relative_posix = relative.as_posix()
+            if relative_posix == '.':
+                return False
+            return bool(spec.match_file(relative_posix))
+        except ValueError:
+            return False
+
+    def _find_matching_pattern(self, path: Path, patterns: tuple[str, ...]) -> str | None:
+        try:
+            relative = path.relative_to(self.source_path)
+            relative_posix = relative.as_posix()
+        except ValueError:
+            return None
+        for pattern in patterns:
+            pattern_spec = PathSpec.from_lines(GitWildMatchPattern, [pattern])
+            if pattern_spec.match_file(relative_posix):
+                return pattern
+        return None
+
+    def _add_path(self, path: Path, parent: QTreeWidgetItem, spec: PathSpec | None) -> None:
+        try:
+            relative = path.relative_to(self.source_path)
+        except ValueError:
+            return
+        is_root = relative.as_posix() == '.'
+        label = path.name if is_root else path.name
+        relative_posix = '' if is_root else relative.as_posix()
+
+        is_matched = self._is_matched_by_pattern(path, spec)
+        pattern = f'{relative_posix}/**' if (path.is_dir() and not is_root) else (relative_posix if not is_root else '')
+
+        item = QTreeWidgetItem([label, pattern or '-', '已排除' if is_matched else '未排除'])
+        item.setData(0, Qt.UserRole, pattern)
+        item.setData(0, Qt.UserRole + 1, is_matched)
+
+        if is_matched and pattern:
+            item.setCheckState(0, Qt.Checked)
+            item.setForeground(2, QColor('#d97706'))
+            self.existing_matched.add(pattern)
+        elif is_matched and not pattern:
+            item.setCheckState(0, Qt.Unchecked)
+            item.setForeground(2, QColor('#6b7280'))
+        else:
+            item.setCheckState(0, Qt.Unchecked)
+            item.setForeground(2, QColor('#10b981'))
+
+        parent.addChild(item)
+
+        if path.is_dir():
+            children = sorted(path.iterdir(), key=lambda item_path: (not item_path.is_dir(), item_path.name.lower()))
+            for child in children:
+                if child.name in {'__pycache__', '.git', '.venv', 'venv', 'node_modules'}:
+                    continue
+                self._add_path(child, item, spec)
+
+    def _update_matched_count(self) -> None:
+        total = len(self.existing_matched)
+        if total > 0:
+            self.matched_count_label.setText(f'当前已有 {total} 项被排除规则匹配（显示为 ☑ 已排除）')
+        else:
+            self.matched_count_label.setText('当前无排除规则匹配项')
+
+    def _collect_checked(self, item: QTreeWidgetItem) -> None:
+        pattern = item.data(0, Qt.UserRole)
+        was_matched = item.data(0, Qt.UserRole + 1)
+        if item.checkState(0) == Qt.Checked and pattern:
+            if not was_matched:
+                self.selected_patterns.append(str(pattern))
+        elif item.checkState(0) == Qt.Unchecked and pattern and was_matched:
+            self.selected_patterns.append(f'!{pattern}')
+        for index in range(item.childCount()):
+            self._collect_checked(item.child(index))
+
+    def _accept_selection(self) -> None:
+        self.selected_patterns = []
+        root = self.tree.invisibleRootItem()
+        for index in range(root.childCount()):
+            self._collect_checked(root.child(index))
+        self.accept()
 
 
 class EntryFileSelectDialog(QDialog):
@@ -466,7 +716,21 @@ class PackagerWindow(QMainWindow):
         self.runtime_mode_combo.currentIndexChanged.connect(self._sync_runtime_mode_ui)
         self.runtime_mode_hint_label = QLabel()
         self.runtime_mode_hint_label.setObjectName('HintLabel')
-        self.runtime_mode_hint_label.setWordWrap(True)
+        self.launcher_mode_combo = QComboBox()
+        self.launcher_mode_combo.addItem('普通 Python 脚本', 'script')
+        self.launcher_mode_combo.addItem('FastAPI / Uvicorn', 'fastapi')
+        self.launcher_mode_combo.currentIndexChanged.connect(self._on_launcher_mode_changed)
+        self.fastapi_app_edit = QLineEdit('main:app')
+        self.fastapi_app_edit.setPlaceholderText('main:app 或 app.main:app')
+        self.fastapi_host_edit = QLineEdit('0.0.0.0')
+        self.fastapi_host_edit.setMaximumWidth(120)
+        self.fastapi_port_spin = QSpinBox()
+        self.fastapi_port_spin.setRange(1, 65535)
+        self.fastapi_port_spin.setValue(8000)
+        self.fastapi_port_spin.setMaximumWidth(90)
+        self.fastapi_reload_check = QCheckBox('reload')
+        self.fastapi_extra_args_edit = QLineEdit()
+        self.fastapi_extra_args_edit.setPlaceholderText('额外 uvicorn 参数，如 --workers 2')
         checkbox_row1.addWidget(self.clean_output_check)
         checkbox_row1.addWidget(self.keep_artifacts_check)
         checkbox_row1.addWidget(self.requirements_check)
@@ -506,24 +770,33 @@ class PackagerWindow(QMainWindow):
 
         settings_row = QHBoxLayout()
         settings_row.setContentsMargins(0, 0, 0, 0)
-        settings_row.setSpacing(10)
-        parallel_label = QLabel('并行:')
+        settings_row.setSpacing(6)
+        parallel_label = QLabel('并行')
         parallel_label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         settings_row.addWidget(parallel_label)
         settings_row.addWidget(self.parallel_jobs_spin)
-        settings_row.addSpacing(20)
-        init_label = QLabel('__init__:')
+        settings_row.addSpacing(8)
+        init_label = QLabel('__init__')
         init_label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         settings_row.addWidget(init_label)
         settings_row.addWidget(self.init_strategy_combo)
-        output_label = QLabel('输出:')
+        output_label = QLabel('输出')
         output_label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         settings_row.addWidget(output_label)
         settings_row.addWidget(self.output_strategy_combo)
-        runtime_label = QLabel('运行环境:')
+        runtime_label = QLabel('运行')
         runtime_label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         settings_row.addWidget(runtime_label)
+        self.runtime_mode_combo.setMinimumWidth(110)
         settings_row.addWidget(self.runtime_mode_combo)
+        launcher_label = QLabel('启动')
+        launcher_label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        settings_row.addWidget(launcher_label)
+        settings_row.addWidget(self.launcher_mode_combo)
+        self.fastapi_config_button = QPushButton('FastAPI...')
+        self.fastapi_config_button.setEnabled(False)
+        self.fastapi_config_button.clicked.connect(self._open_fastapi_config_dialog)
+        settings_row.addWidget(self.fastapi_config_button)
         settings_row.addStretch(1)
         self.exclude_manage_button = QPushButton('排除规则')
         self.exclude_manage_button.clicked.connect(self._open_exclude_dialog)
@@ -548,6 +821,7 @@ class PackagerWindow(QMainWindow):
         options_layout.addStretch(1)
         self._refresh_exclude_summary()
         self._sync_runtime_mode_ui()
+        self._on_launcher_mode_changed(self.launcher_mode_combo.currentIndex())
 
         layout.addWidget(basic_group)
         layout.addWidget(options_group)
@@ -555,11 +829,41 @@ class PackagerWindow(QMainWindow):
         return panel
 
     def _open_exclude_dialog(self) -> None:
-        dialog = ExcludePatternsDialog(self.exclude_patterns, self.system_exclude_patterns, self.project_exclude_patterns, self)
+        source = self.source_edit.text().strip()
+        source_path = Path(source).resolve() if source else None
+        dialog = ExcludePatternsDialog(self.exclude_patterns, self.system_exclude_patterns, self.project_exclude_patterns, source_path, self)
         if dialog.exec() == QDialog.Accepted:
             self.exclude_patterns = dialog.patterns()
             self._refresh_exclude_summary()
             self._append_log('info', f'已更新排除规则，共 {len(self.exclude_patterns)} 条')
+
+
+    def _open_fastapi_config_dialog(self) -> None:
+        dialog = FastAPIConfigDialog(
+            app=self.fastapi_app_edit.text().strip(),
+            host=self.fastapi_host_edit.text().strip(),
+            port=self.fastapi_port_spin.value(),
+            reload=self.fastapi_reload_check.isChecked(),
+            extra_args=self.fastapi_extra_args_edit.text().strip(),
+            parent=self,
+        )
+        if dialog.exec() == QDialog.Accepted:
+            cfg = dialog.config
+            self.fastapi_app_edit.setText(cfg['app'])
+            self.fastapi_host_edit.setText(cfg['host'])
+            self.fastapi_port_spin.setValue(cfg['port'])
+            self.fastapi_reload_check.setChecked(cfg['reload'])
+            self.fastapi_extra_args_edit.setText(cfg['extra_args'])
+
+    def _on_launcher_mode_changed(self, index: int) -> None:
+        if not hasattr(self, 'launcher_mode_combo'):
+            return
+        is_fastapi = self.launcher_mode_combo.currentData() == 'fastapi'
+        self.fastapi_config_button.setEnabled(is_fastapi)
+        if is_fastapi:
+            self.mode_card[1].setText('文件夹/包 → 批量 .pyd (FastAPI)')
+        else:
+            self._sync_mode()
 
     def _refresh_exclude_summary(self) -> None:
         patterns = list(self.exclude_patterns)
@@ -670,6 +974,15 @@ class PackagerWindow(QMainWindow):
         self.cli_command_edit.setText(command)
         self._append_log('info', f'{source}已生成命令: standalone-packager {command}')
 
+    def _fastapi_extra_args(self) -> tuple[str, ...]:
+        raw = self.fastapi_extra_args_edit.text().strip()
+        if not raw:
+            return ()
+        try:
+            return tuple(shlex.split(raw, posix=False))
+        except ValueError:
+            return tuple(raw.split())
+
     def _current_build_cli_command(self) -> str:
         parts = [
             'build',
@@ -677,6 +990,7 @@ class PackagerWindow(QMainWindow):
             '--output', self._quote_cli_value(self.output_edit.text()),
             '--python', self._quote_cli_value(self.python_path_edit.text()),
             '--runtime', str(self.runtime_mode_combo.currentData()),
+            '--launcher-mode', str(self.launcher_mode_combo.currentData()),
             '--init-strategy', str(self.init_strategy_combo.currentData()),
             '--output-strategy', str(self._output_conflict_strategy()),
             '--parallel', str(self.parallel_jobs_spin.value()),
@@ -684,6 +998,16 @@ class PackagerWindow(QMainWindow):
         entry_files = self._entry_files()
         if entry_files:
             parts.extend(['--entry', self._quote_cli_value(entry_files[0])])
+        if self.launcher_mode_combo.currentData() == 'fastapi':
+            parts.extend([
+                '--fastapi-app', self._quote_cli_value(self.fastapi_app_edit.text()),
+                '--host', self._quote_cli_value(self.fastapi_host_edit.text()),
+                '--port', str(self.fastapi_port_spin.value()),
+            ])
+            if self.fastapi_reload_check.isChecked():
+                parts.append('--reload')
+            for item in self._fastapi_extra_args():
+                parts.extend(['--uvicorn-arg', self._quote_cli_value(item)])
         if self.include_sources_check.isChecked():
             parts.append('--include-sources')
         if not self.include_non_py_files_check.isChecked():
@@ -792,6 +1116,7 @@ class PackagerWindow(QMainWindow):
             self.entry_files_edit.setText(dialog.selected_entry)
             self._append_log('info', f'已选择入口文件: {dialog.selected_entry}')
 
+
     def _sync_runtime_mode_ui(self) -> None:
         if not hasattr(self, 'runtime_mode_combo'):
             return
@@ -879,6 +1204,7 @@ class PackagerWindow(QMainWindow):
         if path:
             self.source_edit.setText(path)
             self._load_project_excludes(path)
+            self._detect_fastapi_source(path)
             if not self.output_edit.text().strip():
                 self.output_edit.setText(str(Path(path).resolve().parent / 'dist_pyd'))
 
@@ -897,6 +1223,17 @@ class PackagerWindow(QMainWindow):
             manual_index = self.python_combo.findData('__manual__')
             if manual_index >= 0:
                 self.python_combo.setCurrentIndex(manual_index)
+
+    def _detect_fastapi_source(self, path: str) -> None:
+        detected = detect_fastapi_app(path)
+        if not detected:
+            return
+        self.fastapi_app_edit.setText(detected)
+        if self.runtime_mode_combo.currentData() == 'none':
+            self.runtime_mode_combo.setCurrentIndex(self.runtime_mode_combo.findData('complete'))
+        self.launcher_mode_combo.setCurrentIndex(self.launcher_mode_combo.findData('fastapi'))
+        self._on_launcher_mode_changed(self.launcher_mode_combo.currentIndex())
+        self._append_log('info', f'检测到 FastAPI 应用，已切换 Uvicorn 启动: {detected}')
 
     def _load_project_excludes(self, path: str) -> None:
         target = Path(path).resolve()
@@ -1197,7 +1534,7 @@ class PackagerWindow(QMainWindow):
         self._append_log('info', f'模式: {self._current_mode()}')
         self._append_log('info', f'排除规则数量: {len(exclude_patterns)}')
         self._append_log('info', f'并行任务数: {self.parallel_jobs_spin.value() or "自动"}')
-        self._append_log('info', f'选项: 输出策略={self.output_strategy_combo.currentText()} 清空输出={self.clean_output_check.isChecked()} uv_sync={self.uv_sync_check.isChecked()} 安装requirements={self.requirements_check.isChecked()} 保留构建产物={self.keep_artifacts_check.isChecked()} 复制源文件={self.include_sources_check.isChecked()} 复制资源文件={self.include_non_py_files_check.isChecked()} __init__.py处理={self.init_strategy_combo.currentText()} 运行环境={self.runtime_mode_combo.currentText()} 入口文件={"; ".join(self._entry_files()) or "无"}')
+        self._append_log('info', f'选项: 输出策略={self.output_strategy_combo.currentText()} 清空输出={self.clean_output_check.isChecked()} uv_sync={self.uv_sync_check.isChecked()} 安装requirements={self.requirements_check.isChecked()} 保留构建产物={self.keep_artifacts_check.isChecked()} 复制源文件={self.include_sources_check.isChecked()} 复制资源文件={self.include_non_py_files_check.isChecked()} __init__.py处理={self.init_strategy_combo.currentText()} 运行环境={self.runtime_mode_combo.currentText()} 启动方式={self.launcher_mode_combo.currentText()} FastAPI={self.fastapi_app_edit.text().strip()} {self.fastapi_host_edit.text().strip()}:{self.fastapi_port_spin.value()} reload={self.fastapi_reload_check.isChecked()} uvicorn参数={self.fastapi_extra_args_edit.text().strip() or "无"} 入口文件={"; ".join(self._entry_files()) or "无"}')
 
         thread = threading.Thread(target=self._run_build, args=(source, output, build_python_exe, exclude_patterns), daemon=True)
         thread.start()
@@ -1232,6 +1569,12 @@ class PackagerWindow(QMainWindow):
             init_file_strategy=self.init_strategy_combo.currentData(),
             entry_files=self._entry_files(),
             runtime_mode=self.runtime_mode_combo.currentData(),
+            launcher_mode=self.launcher_mode_combo.currentData(),
+            fastapi_app=self.fastapi_app_edit.text().strip() or 'main:app',
+            fastapi_host=self.fastapi_host_edit.text().strip() or '0.0.0.0',
+            fastapi_port=self.fastapi_port_spin.value(),
+            fastapi_reload=self.fastapi_reload_check.isChecked(),
+            fastapi_extra_args=self._fastapi_extra_args(),
         )
         try:
             result = build_pyd(source, output, python_exe, options=options, log=self._queue_log)
@@ -1373,37 +1716,39 @@ def run_app() -> None:
         QGroupBox {
             background: #ffffff;
             border: 1px solid #d8dde6;
-            border-radius: 10px;
-            margin-top: 10px;
+            border-radius: 8px;
+            margin-top: 8px;
             font-weight: 600;
-            padding-top: 10px;
+            font-size: 11px;
+            padding-top: 8px;
         }
         QGroupBox::title {
             subcontrol-origin: margin;
-            left: 12px;
+            left: 10px;
             padding: 0 4px;
         }
         QFrame#HeaderCard, QFrame#InfoCard {
             background: #ffffff;
             border: 1px solid #d8dde6;
-            border-radius: 10px;
+            border-radius: 8px;
         }
         QLabel#HintLabel, QLabel#CardCaption {
             color: #667085;
-            font-size: 12px;
-            line-height: 1.4;
+            font-size: 11px;
+            line-height: 1.3;
         }
         QLabel#CardValue {
             color: #101828;
-            font-size: 15px;
+            font-size: 13px;
             font-weight: 600;
         }
-        QLineEdit, QPlainTextEdit, QComboBox {
+        QLineEdit, QPlainTextEdit, QComboBox, QSpinBox {
             background: #ffffff;
             border: 1px solid #cfd4dc;
-            border-radius: 8px;
-            padding: 7px 9px;
-            min-height: 18px;
+            border-radius: 6px;
+            padding: 5px 8px;
+            min-height: 16px;
+            font-size: 11px;
         }
         QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus {
             border: 1px solid #2f6fed;
@@ -1411,9 +1756,10 @@ def run_app() -> None:
         QPushButton {
             background: #ffffff;
             border: 1px solid #cfd4dc;
-            border-radius: 8px;
-            padding: 8px 14px;
-            min-height: 18px;
+            border-radius: 6px;
+            padding: 5px 12px;
+            min-height: 16px;
+            font-size: 11px;
         }
         QPushButton:hover {
             background: #f8fafc;
@@ -1425,15 +1771,23 @@ def run_app() -> None:
             color: #98a2b3;
             background: #f2f4f7;
         }
+        QCheckBox {
+            font-size: 11px;
+            spacing: 6px;
+        }
+        QRadioButton {
+            font-size: 11px;
+            spacing: 6px;
+        }
         QProgressBar {
             background: #e5e7eb;
             border: 0;
-            border-radius: 5px;
-            min-height: 10px;
+            border-radius: 4px;
+            min-height: 8px;
         }
         QProgressBar::chunk {
             background: #2f6fed;
-            border-radius: 5px;
+            border-radius: 4px;
         }
         '''
     )
