@@ -141,6 +141,10 @@ class BuildResult:
     warning_messages: list[str]
     error_messages: list[str]
     log_file: Path | None = None
+    runtime_info: PortableRuntimeInfo | None = None
+
+
+@dataclass(slots=True)
 class BuildOptions:
     keep_build_artifacts: bool = False
     include_py_sources: bool = False
@@ -158,8 +162,6 @@ class BuildOptions:
     fastapi_port: int = 8000
     fastapi_reload: bool = False
     fastapi_extra_args: tuple[str, ...] = ()
-    runtime_mode: str = 'none'
-    entry_files: tuple[str, ...] = ()
 
 
 LogCallback = Callable[[str, str], None]
