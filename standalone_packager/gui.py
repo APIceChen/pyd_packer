@@ -78,7 +78,7 @@ class ExcludePatternsDialog(QDialog):
         self.project_patterns = list(project_patterns)
         self.source_path = source_path
         self.setWindowTitle('排除规则管理')
-        self.resize(880, 620)
+        self.resize(880, 600)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(10)
@@ -177,10 +177,10 @@ class FastAPIConfigDialog(QDialog):
     def __init__(self, app: str = 'main:app', host: str = '0.0.0.0', port: int = 8000, reload: bool = False, extra_args: str = '', parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle('FastAPI / Uvicorn 启动配置')
-        self.resize(520, 320)
+        self.resize(500, 300)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 18, 18, 18)
-        layout.setSpacing(14)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(12)
 
         hint = QLabel('配置使用 python -m uvicorn 启动 FastAPI 应用的参数。\n应用格式为 module:attribute，如 main:app 或 app.main:app。')
         hint.setObjectName('HintLabel')
@@ -313,9 +313,9 @@ class ExcludePathSelectDialog(QDialog):
         self.selected_patterns: list[str] = []
         self.existing_matched: set[str] = set()
         self.setWindowTitle('选择排除文件/目录')
-        self.resize(820, 600)
+        self.resize(800, 560)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(10)
 
         hint = QLabel('勾选需要排除的文件或目录。\n☑ 已勾选项表示当前已被排除规则匹配，取消勾选可移除对应规则；☐ 未勾选表示未排除，勾选后加入排除列表。')
