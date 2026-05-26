@@ -11,8 +11,8 @@ import sys
 import threading
 import time
 
-from PySide6.QtCore import QTimer, Qt
-from PySide6.QtGui import QColor, QFont
+from PySide6.QtCore import QEvent, QObject, QTimer, Qt
+from PySide6.QtGui import QColor, QFont, QPalette
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QFrame,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -31,6 +32,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QRadioButton,
+    QScrollArea,
     QSizePolicy,
     QSpinBox,
     QSplitter,
@@ -78,7 +80,7 @@ class ExcludePatternsDialog(QDialog):
         self.setWindowTitle('排除规则管理')
         self.resize(880, 620)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(10)
 
         hint = QLabel('每行一条排除规则。用于控制打包时哪些目录或文件既不打包，也不复制。\n默认会合并系统规则与当前项目 .gitignore 中的忽略规则。')
@@ -94,7 +96,7 @@ class ExcludePatternsDialog(QDialog):
         self.editor = QPlainTextEdit()
         self.editor.setPlainText('\n'.join(patterns))
         self.editor.setLineWrapMode(QPlainTextEdit.NoWrap)
-        self.editor.setFont(QFont('Consolas', 10))
+        self.editor.setFont(QFont('Cascadia Code', 11))
         self.editor.textChanged.connect(self._refresh_summary)
         layout.addWidget(self.editor, 1)
 
@@ -251,9 +253,9 @@ class BuildPreviewDialog(QDialog):
         super().__init__(parent)
         self.source_path = source_path.resolve()
         self.setWindowTitle('文件预览')
-        self.resize(900, 640)
+        self.resize(880, 600)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(10)
 
         summary = QLabel(f'待编译 {len(result.module_files)} 个｜资源 {len(result.resource_files)} 个｜跳过 {len(result.skipped_files)} 个')
@@ -443,9 +445,9 @@ class EntryFileSelectDialog(QDialog):
         self.source_path = source_path.resolve()
         self.selected_entry = current_entry.strip().replace('\\', '/')
         self.setWindowTitle('选择入口文件')
-        self.resize(760, 560)
+        self.resize(740, 540)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(10)
 
         hint = QLabel('选择一个 .py 文件作为入口文件。入口文件会保留源码并由 launcher.py 启动。')
@@ -519,12 +521,28 @@ class EntryFileSelectDialog(QDialog):
         self.accept()
 
 
+class PressAnimationFilter(QObject):
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if not isinstance(watched, QWidget):
+            return False
+        if event.type() == QEvent.MouseButtonPress and watched.isEnabled():
+            watched.setProperty('pressedMotion', True)
+            watched.style().unpolish(watched)
+            watched.style().polish(watched)
+        elif event.type() in (QEvent.MouseButtonRelease, QEvent.MouseButtonDblClick, QEvent.Leave):
+            if watched.property('pressedMotion'):
+                watched.setProperty('pressedMotion', False)
+                watched.style().unpolish(watched)
+                watched.style().polish(watched)
+        return False
+
+
 class PackagerWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle('通用 Python 打包器')
-        self.resize(1240, 820)
-        self.setMinimumSize(1120, 760)
+        self.resize(1320, 860)
+        self.setMinimumSize(1180, 780)
         self.log_queue: queue.Queue[tuple[str, str]] = queue.Queue()
         self._is_building = False
         self._build_started_at = 0.0
@@ -536,29 +554,39 @@ class PackagerWindow(QMainWindow):
         self.default_exclude_patterns: list[str] = list(BuildOptions().exclude_patterns)
         self.exclude_patterns: list[str] = list(BuildOptions().exclude_patterns)
         self._build_ui()
+        self._install_motion_effects()
         self._load_interpreters(initial=True)
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._poll_logs)
         self._timer.start(150)
 
     def _build_ui(self) -> None:
-        central = QWidget()
+        central = QFrame()
+        central.setObjectName('AppSurface')
         root = QVBoxLayout(central)
-        root.setContentsMargins(16, 16, 16, 16)
+        root.setContentsMargins(18, 16, 18, 16)
         root.setSpacing(12)
 
         root.addWidget(self._build_header())
         root.addWidget(self._build_summary_cards())
 
         splitter = QSplitter(Qt.Horizontal)
-        splitter.addWidget(self._build_left_panel())
+        left_scroll = QScrollArea()
+        left_scroll.setObjectName('SideScrollArea')
+        left_scroll.setWidgetResizable(True)
+        left_scroll.setFrameShape(QFrame.NoFrame)
+        left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        left_scroll.setWidget(self._build_left_panel())
+        splitter.addWidget(left_scroll)
         splitter.addWidget(self._build_right_panel())
-        splitter.setSizes([540, 660])
+        splitter.setSizes([620, 700])
         root.addWidget(splitter, 1)
 
         action_row = QHBoxLayout()
         action_row.setSpacing(8)
         self.build_button = QPushButton('开始打包')
+        self.build_button.setObjectName('PrimaryButton')
+        self.build_button.setMinimumHeight(32)
         self.build_button.clicked.connect(self._start_build)
         self.preview_button = QPushButton('预览文件')
         self.preview_button.clicked.connect(self._preview_build_files)
@@ -593,6 +621,7 @@ class PackagerWindow(QMainWindow):
         self.progress.setValue(0)
         self.progress.setFormat('等待开始')
         self.progress.setTextVisible(True)
+        self.progress.setMinimumHeight(20)
         root.addWidget(self.progress)
 
         self.setCentralWidget(central)
@@ -600,17 +629,21 @@ class PackagerWindow(QMainWindow):
         self.statusBar().showMessage('就绪')
         self._append_log('info', '请选择源路径、输出目录与 Python 解释器后开始打包。')
 
+    def _install_motion_effects(self) -> None:
+        self._press_animation_filter = PressAnimationFilter(self)
+        targets = self.findChildren(QPushButton) + self.findChildren(QComboBox) + self.findChildren(QSpinBox)
+        for widget in targets:
+            widget.installEventFilter(self._press_animation_filter)
+
     def _build_header(self) -> QWidget:
         frame = QFrame()
         frame.setObjectName('HeaderCard')
         layout = QVBoxLayout(frame)
-        layout.setContentsMargins(18, 18, 18, 18)
+        layout.setContentsMargins(20, 16, 20, 16)
         layout.setSpacing(6)
 
         title = QLabel('Python → PYD 打包器')
-        title_font = QFont('Microsoft YaHei UI', 17)
-        title_font.setBold(True)
-        title.setFont(title_font)
+        title.setObjectName('HeaderTitle')
 
         subtitle = QLabel('支持从 uv 自动发现已安装解释器，优先选择 uv 管理版本；仅在未纳入 uv 时再手动指定解释器路径。')
         subtitle.setWordWrap(True)
@@ -642,8 +675,8 @@ class PackagerWindow(QMainWindow):
         card.setObjectName('InfoCard')
         card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         layout = QVBoxLayout(card)
-        layout.setContentsMargins(16, 14, 16, 14)
-        layout.setSpacing(6)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(4)
 
         caption_label = QLabel(caption)
         caption_label.setObjectName('CardCaption')
@@ -659,13 +692,14 @@ class PackagerWindow(QMainWindow):
         panel = QWidget()
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(12)
+        layout.setSpacing(10)
 
         basic_group = QGroupBox('基础配置')
         basic_layout = QVBoxLayout(basic_group)
-        basic_layout.setSpacing(10)
+        basic_layout.setSpacing(8)
 
         mode_row = QHBoxLayout()
+        mode_row.setSpacing(10)
         self.file_mode_radio = QRadioButton('单文件 .py → .pyd')
         self.dir_mode_radio = QRadioButton('文件夹/包 → 批量 .pyd')
         self.file_mode_radio.setChecked(True)
@@ -678,8 +712,9 @@ class PackagerWindow(QMainWindow):
 
         form = QFormLayout()
         form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        form.setHorizontalSpacing(14)
-        form.setVerticalSpacing(12)
+        form.setHorizontalSpacing(12)
+        form.setVerticalSpacing(10)
+        form.setContentsMargins(0, 4, 0, 4)
 
         self.source_edit = QLineEdit()
         self.output_edit = QLineEdit()
@@ -700,15 +735,17 @@ class PackagerWindow(QMainWindow):
         options_layout.setSpacing(8)
 
         checkbox_row1 = QHBoxLayout()
-        checkbox_row1.setSpacing(16)
+        checkbox_row1.setSpacing(14)
         self.clean_output_check = QCheckBox('清空输出目录')
         self.keep_artifacts_check = QCheckBox('保留构建产物')
         self.requirements_check = QCheckBox('安装 requirements.txt')
         self.requirements_check.setEnabled(False)
         self.uv_sync_check = QCheckBox('普通模式执行 uv sync')
-        self.uv_sync_check.setToolTip('仅在“不携带运行环境”时可用；完整打包会自动同步输出 .venv，配置打包由目标机器 bootstrap.bat 同步。')
+        self.uv_sync_check.setToolTip('仅在"不携带运行环境"时可用；完整打包会自动同步输出 .venv，配置打包由目标机器 bootstrap.bat 同步。')
         self.uv_sync_check.setEnabled(False)
         self.runtime_mode_combo = QComboBox()
+        self.runtime_mode_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.runtime_mode_combo.setMinimumContentsLength(8)
         self.runtime_mode_combo.addItem('不携带运行环境', 'none')
         self.runtime_mode_combo.addItem('完整打包：Python + .venv + 依赖', 'complete')
         self.runtime_mode_combo.addItem('配置打包：Python + uv + 锁文件', 'config')
@@ -717,6 +754,8 @@ class PackagerWindow(QMainWindow):
         self.runtime_mode_hint_label = QLabel()
         self.runtime_mode_hint_label.setObjectName('HintLabel')
         self.launcher_mode_combo = QComboBox()
+        self.launcher_mode_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.launcher_mode_combo.setMinimumContentsLength(8)
         self.launcher_mode_combo.addItem('普通 Python 脚本', 'script')
         self.launcher_mode_combo.addItem('FastAPI / Uvicorn', 'fastapi')
         self.launcher_mode_combo.currentIndexChanged.connect(self._on_launcher_mode_changed)
@@ -738,7 +777,7 @@ class PackagerWindow(QMainWindow):
         checkbox_row1.addStretch(1)
 
         checkbox_row2 = QHBoxLayout()
-        checkbox_row2.setSpacing(16)
+        checkbox_row2.setSpacing(14)
         self.include_sources_check = QCheckBox('复制 .py 源文件')
         self.include_non_py_files_check = QCheckBox('复制资源文件')
         self.include_non_py_files_check.setChecked(True)
@@ -755,52 +794,48 @@ class PackagerWindow(QMainWindow):
         self.parallel_jobs_spin.setValue(0)
         self.parallel_jobs_spin.setSpecialValueText('自动')
         self.parallel_jobs_spin.setToolTip('0 表示自动按模块数和 CPU 核心数选择并行任务数')
-        self.parallel_jobs_spin.setMaximumWidth(70)
+        self.parallel_jobs_spin.setMinimumWidth(104)
+        self.parallel_jobs_spin.setMaximumWidth(120)
 
         self.init_strategy_combo = QComboBox()
+        self.init_strategy_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.init_strategy_combo.setMinimumContentsLength(8)
         self.init_strategy_combo.addItem('保留原 __init__.py', 'preserve')
         self.init_strategy_combo.addItem('生成空 __init__.py', 'empty')
         self.init_strategy_combo.addItem('不复制', 'skip')
         self.init_strategy_combo.setToolTip('控制包标记文件 __init__.py 的处理方式')
         self.output_strategy_combo = QComboBox()
+        self.output_strategy_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.output_strategy_combo.setMinimumContentsLength(8)
         self.output_strategy_combo.addItem('保留并覆盖同名文件', OutputConflictStrategy.KEEP)
         self.output_strategy_combo.addItem('打包前清空输出目录', OutputConflictStrategy.CLEAN)
         self.output_strategy_combo.addItem('输出目录非空则停止', OutputConflictStrategy.FAIL_IF_NOT_EMPTY)
         self.output_strategy_combo.setToolTip('控制输出目录已有内容的处理方式')
+        settings_form = QFormLayout()
+        settings_form.setContentsMargins(0, 4, 0, 2)
+        settings_form.setHorizontalSpacing(10)
+        settings_form.setVerticalSpacing(8)
+        settings_form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        settings_form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        settings_form.addRow('并行', self.parallel_jobs_spin)
+        settings_form.addRow('__init__', self.init_strategy_combo)
+        settings_form.addRow('输出', self.output_strategy_combo)
+        settings_form.addRow('运行', self.runtime_mode_combo)
+        settings_form.addRow('启动', self.launcher_mode_combo)
 
-        settings_row = QHBoxLayout()
-        settings_row.setContentsMargins(0, 0, 0, 0)
-        settings_row.setSpacing(6)
-        parallel_label = QLabel('并行')
-        parallel_label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-        settings_row.addWidget(parallel_label)
-        settings_row.addWidget(self.parallel_jobs_spin)
-        settings_row.addSpacing(8)
-        init_label = QLabel('__init__')
-        init_label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-        settings_row.addWidget(init_label)
-        settings_row.addWidget(self.init_strategy_combo)
-        output_label = QLabel('输出')
-        output_label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-        settings_row.addWidget(output_label)
-        settings_row.addWidget(self.output_strategy_combo)
-        runtime_label = QLabel('运行')
-        runtime_label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-        settings_row.addWidget(runtime_label)
-        self.runtime_mode_combo.setMinimumWidth(110)
-        settings_row.addWidget(self.runtime_mode_combo)
-        launcher_label = QLabel('启动')
-        launcher_label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-        settings_row.addWidget(launcher_label)
-        settings_row.addWidget(self.launcher_mode_combo)
+        action_grid = QGridLayout()
+        action_grid.setContentsMargins(0, 0, 0, 0)
+        action_grid.setHorizontalSpacing(8)
+        action_grid.setVerticalSpacing(8)
+        action_grid.setColumnStretch(0, 1)
+        action_grid.setColumnStretch(1, 1)
         self.fastapi_config_button = QPushButton('FastAPI...')
         self.fastapi_config_button.setEnabled(False)
         self.fastapi_config_button.clicked.connect(self._open_fastapi_config_dialog)
-        settings_row.addWidget(self.fastapi_config_button)
-        settings_row.addStretch(1)
+        action_grid.addWidget(self.fastapi_config_button, 0, 0)
         self.exclude_manage_button = QPushButton('排除规则')
         self.exclude_manage_button.clicked.connect(self._open_exclude_dialog)
-        settings_row.addWidget(self.exclude_manage_button)
+        action_grid.addWidget(self.exclude_manage_button, 0, 1)
 
         self.exclude_summary_label = QLabel()
         self.exclude_summary_label.setObjectName('HintLabel')
@@ -809,13 +844,14 @@ class PackagerWindow(QMainWindow):
         options_layout.addLayout(checkbox_row1)
         options_layout.addLayout(checkbox_row2)
         entry_row = QHBoxLayout()
-        entry_row.setContentsMargins(0, 0, 0, 0)
+        entry_row.setContentsMargins(0, 4, 0, 2)
         entry_row.setSpacing(8)
         entry_row.addWidget(QLabel('入口文件:'))
         entry_row.addWidget(self.entry_files_edit, 1)
         entry_row.addWidget(self.entry_select_button)
         options_layout.addLayout(entry_row)
-        options_layout.addLayout(settings_row)
+        options_layout.addLayout(settings_form)
+        options_layout.addLayout(action_grid)
         options_layout.addWidget(self.exclude_summary_label)
         options_layout.addWidget(self.runtime_mode_hint_label)
         options_layout.addStretch(1)
@@ -899,11 +935,11 @@ class PackagerWindow(QMainWindow):
         panel = QWidget()
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(12)
+        layout.setSpacing(10)
 
         log_group = QGroupBox('执行日志')
         log_layout = QVBoxLayout(log_group)
-        log_layout.setSpacing(8)
+        log_layout.setSpacing(6)
 
         log_hint = QLabel('构建输出、错误信息、解释器发现结果和生成文件会显示在此。')
         log_hint.setObjectName('HintLabel')
@@ -917,12 +953,12 @@ class PackagerWindow(QMainWindow):
         self.log_edit = QPlainTextEdit()
         self.log_edit.setReadOnly(True)
         self.log_edit.setLineWrapMode(QPlainTextEdit.WidgetWidth)
-        self.log_edit.setFont(QFont('Consolas', 10))
+        self.log_edit.setFont(QFont('Cascadia Code', 11))
         log_layout.addWidget(self.log_edit, 1)
 
         cli_group = QGroupBox('命令行执行')
         cli_layout = QVBoxLayout(cli_group)
-        cli_layout.setSpacing(8)
+        cli_layout.setSpacing(6)
         cli_hint = QLabel('可输入命令行参数，例如：build --source app --output dist --runtime complete --entry main.py；输入 --help 查看命令指南。')
         cli_hint.setObjectName('HintLabel')
         cli_hint.setWordWrap(True)
@@ -948,9 +984,10 @@ class PackagerWindow(QMainWindow):
         wrapper = QWidget()
         layout = QHBoxLayout(wrapper)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(8)
-        button = QPushButton('选择')
-        button.setMinimumWidth(92)
+        layout.setSpacing(6)
+        button = QPushButton('浏览')
+        button.setMinimumWidth(56)
+        button.setMaximumWidth(80)
         button.clicked.connect(callback)
         layout.addWidget(line_edit, 1)
         layout.addWidget(button)
@@ -1705,92 +1742,284 @@ class PackagerWindow(QMainWindow):
         os.startfile(str(path))
 
 
+def _windows_accent_color() -> str:
+    if sys.platform != 'win32':
+        return '#3b82f6'
+    try:
+        import ctypes
+        color = ctypes.c_uint32()
+        opaque = ctypes.c_bool()
+        if ctypes.windll.dwmapi.DwmGetColorizationColor(ctypes.byref(color), ctypes.byref(opaque)) != 0:
+            return '#3b82f6'
+        value = color.value
+        red = (value >> 16) & 0xff
+        green = (value >> 8) & 0xff
+        blue = value & 0xff
+        return f'#{red:02x}{green:02x}{blue:02x}'
+    except Exception:
+        return '#3b82f6'
+
+
+def _apply_windows_backdrop(window: QMainWindow, dark: bool) -> None:
+    if sys.platform != 'win32':
+        return
+    try:
+        import ctypes
+        hwnd = int(window.winId())
+        backdrop = ctypes.c_int(2)
+        dark_mode = ctypes.c_int(1 if dark else 0)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 38, ctypes.byref(backdrop), ctypes.sizeof(backdrop))
+        for attr in (20, 19):
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(dark_mode), ctypes.sizeof(dark_mode))
+    except Exception:
+        return
+
+
+def _apply_modern_windows_style(app: QApplication) -> bool:
+    app.setStyle('Fusion')
+    app.setFont(QFont('Segoe UI Variable', 9))
+    palette = app.palette()
+    window_color = palette.color(QPalette.Window)
+    is_dark = window_color.lightness() < 128
+    accent = _windows_accent_color()
+    if is_dark:
+        surface = 'rgba(32, 33, 37, 232)'
+        surface_solid = '#202125'
+        card = 'rgba(44, 45, 51, 224)'
+        card_hover = 'rgba(56, 57, 64, 236)'
+        border = 'rgba(255, 255, 255, 24)'
+        border_light = 'rgba(255, 255, 255, 14)'
+        input_bg = 'rgba(30, 31, 36, 232)'
+        input_focus = accent
+        muted = '#a1a1aa'
+        text = '#e5e7eb'
+        strong = '#f9fafb'
+        button_bg = 'rgba(50, 51, 57, 224)'
+        button_hover = 'rgba(62, 63, 71, 236)'
+        button_pressed = 'rgba(38, 39, 44, 244)'
+        progress_bg = 'rgba(255, 255, 255, 18)'
+        menu_bg = 'rgba(38, 39, 45, 248)'
+        code_bg = 'rgba(24, 25, 29, 238)'
+        group_title = '#e5e7eb'
+        accent_hover = '#60a5fa'
+        accent_soft = 'rgba(96, 165, 250, 32)'
+        divider = 'rgba(255, 255, 255, 18)'
+        scrollbar_thumb = 'rgba(255, 255, 255, 42)'
+        scrollbar_thumb_hover = 'rgba(255, 255, 255, 68)'
+        disabled_bg = 'rgba(255, 255, 255, 10)'
+        disabled_border = 'rgba(255, 255, 255, 12)'
+        disabled_text = 'rgba(229, 231, 235, 82)'
+    else:
+        surface = 'rgba(248, 250, 252, 238)'
+        surface_solid = '#f8fafc'
+        card = 'rgba(255, 255, 255, 236)'
+        card_hover = 'rgba(255, 255, 255, 250)'
+        border = 'rgba(100, 116, 139, 42)'
+        border_light = 'rgba(148, 163, 184, 28)'
+        input_bg = 'rgba(255, 255, 255, 244)'
+        input_focus = accent
+        muted = '#64748b'
+        text = '#1e293b'
+        strong = '#0f172a'
+        button_bg = 'rgba(255, 255, 255, 232)'
+        button_hover = 'rgba(248, 250, 252, 250)'
+        button_pressed = 'rgba(241, 245, 249, 255)'
+        progress_bg = 'rgba(226, 232, 240, 128)'
+        menu_bg = 'rgba(255, 255, 255, 250)'
+        code_bg = 'rgba(248, 250, 252, 238)'
+        group_title = '#334155'
+        accent_hover = '#2563eb'
+        accent_soft = 'rgba(59, 130, 246, 24)'
+        divider = 'rgba(148, 163, 184, 38)'
+        scrollbar_thumb = 'rgba(148, 163, 184, 76)'
+        scrollbar_thumb_hover = 'rgba(100, 116, 139, 112)'
+        disabled_bg = 'rgba(226, 232, 240, 92)'
+        disabled_border = 'rgba(148, 163, 184, 36)'
+        disabled_text = 'rgba(100, 116, 139, 118)'
+
+    arrow_icon = 'ui_chevron_down_dark.svg' if is_dark else 'ui_chevron_down_light.svg'
+    up_arrow_icon = 'ui_chevron_up_dark.svg' if is_dark else 'ui_chevron_up_light.svg'
+    arrow_path = (Path(__file__).with_name(arrow_icon)).as_posix()
+    up_arrow_path = (Path(__file__).with_name(up_arrow_icon)).as_posix()
+    disabled_arrow_path = (Path(__file__).with_name('ui_chevron_down_disabled.svg')).as_posix()
+    disabled_up_arrow_path = (Path(__file__).with_name('ui_chevron_up_disabled.svg')).as_posix()
+
+    app.setStyleSheet(f'''
+        * {{
+            font-family: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+            font-size: 13px;
+            color: {text};
+            outline: none;
+        }}
+        QToolTip {{
+            background: {menu_bg};
+            color: {text};
+            border: 1px solid {border};
+            border-radius: 6px;
+            padding: 6px 8px;
+        }}
+        QMainWindow {{ background: {surface_solid}; }}
+        QFrame#AppSurface {{ background: {surface}; border: 1px solid {border_light}; border-radius: 12px; }}
+        QFrame#HeaderCard {{ background: {card}; border: 1px solid {border}; border-radius: 12px; }}
+        QScrollArea#SideScrollArea {{ background: transparent; border: none; }}
+        QScrollArea#SideScrollArea > QWidget > QWidget {{ background: transparent; }}
+        QFrame#InfoCard {{ background: {card}; border: 1px solid {border}; border-radius: 10px; }}
+        QFrame#InfoCard:hover {{ background: {card_hover}; border-color: {accent}; }}
+        QGroupBox {{
+            background: {card};
+            border: 1px solid {border};
+            border-radius: 10px;
+            margin-top: 10px;
+            padding: 18px 16px 14px 16px;
+            font-weight: 600;
+            font-size: 13px;
+        }}
+        QGroupBox::title {{
+            subcontrol-origin: margin;
+            subcontrol-position: top left;
+            left: 14px;
+            padding: 2px 8px;
+            color: {group_title};
+            background: transparent;
+        }}
+        QLabel#HeaderTitle {{ color: {strong}; font-size: 22px; font-weight: 700; letter-spacing: -0.3px; }}
+        QLabel#HintLabel, QLabel#CardCaption {{ color: {muted}; font-size: 12px; line-height: 1.4; }}
+        QLabel#CardValue {{ color: {strong}; font-size: 13px; font-weight: 600; word-break: break-all; }}
+        QLineEdit, QComboBox, QSpinBox {{
+            background: {input_bg};
+            border: 1px solid {border};
+            border-radius: 6px;
+            padding: 6px 10px;
+            min-height: 20px;
+            selection-background-color: {accent};
+            selection-color: #ffffff;
+        }}
+        QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QPlainTextEdit:disabled {{
+            background: {disabled_bg};
+            border-color: {disabled_border};
+            color: {disabled_text};
+        }}
+        QComboBox:disabled::down-arrow {{ color: {disabled_text}; }}
+        QLineEdit:hover, QComboBox:hover, QSpinBox:hover {{ border-color: {scrollbar_thumb_hover}; }}
+        QLineEdit:focus, QComboBox:focus, QSpinBox:focus {{ border: 1px solid {input_focus}; background: {input_bg}; }}
+        QComboBox[pressedMotion="true"], QSpinBox[pressedMotion="true"] {{ background: {button_pressed}; border-color: {accent}; }}
+        QPlainTextEdit {{
+            background: {code_bg};
+            border: 1px solid {border};
+            border-radius: 6px;
+            padding: 8px 10px;
+            font-family: "Cascadia Mono", "Consolas", "Courier New", monospace;
+            font-size: 12px;
+            line-height: 1.45;
+            selection-background-color: {accent};
+            selection-color: #ffffff;
+        }}
+        QPlainTextEdit:focus {{ border: 1px solid {input_focus}; }}
+        QPlainTextEdit:hover {{ border-color: {scrollbar_thumb_hover}; }}
+        QComboBox {{ padding-right: 30px; }}
+        QComboBox::drop-down {{ subcontrol-origin: padding; subcontrol-position: top right; border: none; width: 28px; background: transparent; border-top-right-radius: 6px; border-bottom-right-radius: 6px; }}
+        QComboBox::drop-down:hover {{ background: {accent_soft}; }}
+        QComboBox::down-arrow {{
+            image: url("{arrow_path}");
+            width: 12px;
+            height: 12px;
+            margin-right: 8px;
+        }}
+        QComboBox::down-arrow:disabled {{
+            image: url("{disabled_arrow_path}");
+        }}
+        QComboBox QAbstractItemView {{
+            background: {menu_bg};
+            border: 1px solid {border};
+            border-radius: 8px;
+            padding: 4px;
+            selection-background-color: {accent};
+            selection-color: #ffffff;
+            outline: none;
+            color: {text};
+        }}
+        QComboBox QAbstractItemView::item {{ padding: 6px 20px 6px 12px; border-radius: 4px; min-height: 28px; }}
+        QComboBox QAbstractItemView::item:hover {{ background-color: {accent_soft}; color: {strong}; }}
+        QComboBox QAbstractItemView::item:selected {{ background-color: {accent}; color: #ffffff; }}
+        QMenu {{ background: {menu_bg}; border: 1px solid {border}; border-radius: 8px; padding: 4px; color: {text}; }}
+        QMenu::item {{ padding: 6px 28px 6px 14px; border-radius: 4px; min-height: 28px; }}
+        QMenu::item:selected {{ background-color: {accent}; color: #ffffff; }}
+        QMenu::separator {{ height: 1px; background: {divider}; margin: 4px 8px; }}
+        QPushButton {{
+            background: {button_bg};
+            border: 1px solid {border};
+            border-radius: 6px;
+            padding: 6px 18px;
+            min-height: 24px;
+            font-weight: 500;
+            font-size: 13px;
+            color: {text};
+        }}
+        QPushButton:hover {{ background: {button_hover}; border-color: {scrollbar_thumb_hover}; }}
+        QPushButton[pressedMotion="true"] {{ padding-top: 7px; padding-bottom: 5px; background: {button_pressed}; border-color: {accent}; }}
+        QPushButton:pressed {{ background: {button_pressed}; border-color: {accent}; }}
+        QPushButton:disabled {{
+            color: {disabled_text};
+            background: {disabled_bg};
+            border: 1px solid {disabled_border};
+        }}
+        QPushButton#PrimaryButton {{ color: #ffffff; background: {accent}; border: 1px solid {accent}; font-weight: 600; padding: 6px 22px; border-radius: 6px; }}
+        QPushButton#PrimaryButton:hover {{ background: {accent_hover}; border-color: {accent_hover}; }}
+        QPushButton#PrimaryButton[pressedMotion="true"] {{ padding-top: 7px; padding-bottom: 5px; background: {accent}; border-color: {accent}; }}
+        QPushButton#PrimaryButton:pressed {{ background: {accent}; border-color: {accent}; }}
+        QPushButton#PrimaryButton:disabled {{ color: rgba(255, 255, 255, 110); background: {disabled_bg}; border-color: {disabled_border}; }}
+        QCheckBox, QRadioButton {{ spacing: 6px; font-size: 13px; }}
+        QCheckBox::indicator, QRadioButton::indicator {{ width: 16px; height: 16px; }}
+        QCheckBox::indicator {{ border: 1px solid {scrollbar_thumb_hover}; border-radius: 4px; background: {input_bg}; }}
+        QCheckBox::indicator:hover {{ border-color: {accent}; }}
+        QCheckBox::indicator:checked {{ background: {accent}; border-color: {accent}; }}
+        QCheckBox::indicator:checked:hover {{ background: {accent_hover}; border-color: {accent_hover}; }}
+        QCheckBox::indicator:disabled {{ background: {disabled_bg}; border-color: {disabled_border}; }}
+        QCheckBox::indicator:checked:disabled {{ background: {disabled_border}; border-color: {disabled_border}; }}
+        QCheckBox:disabled, QRadioButton:disabled {{ color: {disabled_text}; }}
+        QRadioButton::indicator {{ border: 1px solid {scrollbar_thumb_hover}; border-radius: 8px; background: {input_bg}; }}
+        QRadioButton::indicator:hover {{ border-color: {accent}; }}
+        QRadioButton::indicator:checked {{ border: 1px solid {accent}; background: {accent}; }}
+        QRadioButton::indicator:disabled {{ background: {disabled_bg}; border-color: {disabled_border}; }}
+        QRadioButton::indicator:checked:disabled {{ border: 1px solid {disabled_border}; background: {disabled_border}; }}
+        QSpinBox {{ padding-right: 22px; }}
+        QSpinBox::up-button {{ subcontrol-origin: border; subcontrol-position: top right; border: none; width: 22px; height: 12px; top: 2px; right: 2px; background: transparent; border-top-right-radius: 5px; }}
+        QSpinBox::down-button {{ subcontrol-origin: border; subcontrol-position: bottom right; border: none; width: 22px; height: 12px; bottom: 2px; right: 2px; background: transparent; border-bottom-right-radius: 5px; }}
+        QSpinBox::up-button:hover, QSpinBox::down-button:hover {{ background: {accent_soft}; }}
+        QSpinBox::up-arrow {{ image: url("{up_arrow_path}"); width: 10px; height: 10px; }}
+        QSpinBox::down-arrow {{ image: url("{arrow_path}"); width: 10px; height: 10px; }}
+        QSpinBox::up-arrow:disabled {{ image: url("{disabled_up_arrow_path}"); }}
+        QSpinBox::down-arrow:disabled {{ image: url("{disabled_arrow_path}"); }}
+        QProgressBar {{ background: {progress_bg}; border: none; border-radius: 5px; min-height: 16px; max-height: 20px; text-align: center; font-size: 11px; color: {muted}; }}
+        QProgressBar::chunk {{ background: {accent}; border-radius: 5px; }}
+        QSplitter::handle {{ background: transparent; width: 6px; height: 6px; }}
+        QSplitter::handle:horizontal {{ width: 3px; margin: 4px 0; background: {divider}; border-radius: 2px; }}
+        QSplitter::handle:horizontal:hover {{ background: {accent}; }}
+        QScrollBar:vertical {{ background: transparent; width: 11px; margin: 2px 1px 2px 1px; }}
+        QScrollBar::handle:vertical {{ background: {scrollbar_thumb}; border-radius: 5px; min-height: 36px; margin: 1px; }}
+        QScrollBar::handle:vertical:hover {{ background: {scrollbar_thumb_hover}; }}
+        QScrollBar::handle:vertical:pressed {{ background: {accent}; }}
+        QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+        QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
+        QScrollBar:horizontal {{ background: transparent; height: 11px; margin: 1px 2px 1px 2px; }}
+        QScrollBar::handle:horizontal {{ background: {scrollbar_thumb}; border-radius: 5px; min-width: 36px; margin: 1px; }}
+        QScrollBar::handle:horizontal:hover {{ background: {scrollbar_thumb_hover}; }}
+        QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{ width: 0; }}
+        QStatusBar {{ background: transparent; color: {muted}; font-size: 12px; border-top: 1px solid {divider}; padding: 2px 8px; }}
+        QMessageBox, QDialog {{ background: {surface}; }}
+        QTreeWidget {{ background: {input_bg}; border: 1px solid {border}; border-radius: 6px; padding: 4px; selection-background-color: {accent}; selection-color: #ffffff; outline: none; alternate-background-color: {card_hover}; }}
+        QTreeWidget::item {{ padding: 3px 6px; min-height: 24px; border-radius: 3px; }}
+        QTreeWidget::item:hover {{ background-color: {card_hover}; color: {strong}; }}
+        QTreeWidget::item:selected {{ background-color: {accent}; color: #ffffff; }}
+        ''')
+    return is_dark
+
+
 def run_app() -> None:
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName('通用 Python 打包器')
-    app.setStyle('WindowsVista')
-    app.setFont(QFont('Microsoft YaHei UI', 9))
-    app.setStyleSheet(
-        '''
-        QMainWindow { background: #f3f4f6; }
-        QGroupBox {
-            background: #ffffff;
-            border: 1px solid #d8dde6;
-            border-radius: 8px;
-            margin-top: 8px;
-            font-weight: 600;
-            font-size: 11px;
-            padding-top: 8px;
-        }
-        QGroupBox::title {
-            subcontrol-origin: margin;
-            left: 10px;
-            padding: 0 4px;
-        }
-        QFrame#HeaderCard, QFrame#InfoCard {
-            background: #ffffff;
-            border: 1px solid #d8dde6;
-            border-radius: 8px;
-        }
-        QLabel#HintLabel, QLabel#CardCaption {
-            color: #667085;
-            font-size: 11px;
-            line-height: 1.3;
-        }
-        QLabel#CardValue {
-            color: #101828;
-            font-size: 13px;
-            font-weight: 600;
-        }
-        QLineEdit, QPlainTextEdit, QComboBox, QSpinBox {
-            background: #ffffff;
-            border: 1px solid #cfd4dc;
-            border-radius: 6px;
-            padding: 5px 8px;
-            min-height: 16px;
-            font-size: 11px;
-        }
-        QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus {
-            border: 1px solid #2f6fed;
-        }
-        QPushButton {
-            background: #ffffff;
-            border: 1px solid #cfd4dc;
-            border-radius: 6px;
-            padding: 5px 12px;
-            min-height: 16px;
-            font-size: 11px;
-        }
-        QPushButton:hover {
-            background: #f8fafc;
-        }
-        QPushButton:pressed {
-            background: #eef2f7;
-        }
-        QPushButton:disabled {
-            color: #98a2b3;
-            background: #f2f4f7;
-        }
-        QCheckBox {
-            font-size: 11px;
-            spacing: 6px;
-        }
-        QRadioButton {
-            font-size: 11px;
-            spacing: 6px;
-        }
-        QProgressBar {
-            background: #e5e7eb;
-            border: 0;
-            border-radius: 4px;
-            min-height: 8px;
-        }
-        QProgressBar::chunk {
-            background: #2f6fed;
-            border-radius: 4px;
-        }
-        '''
-    )
+    is_dark = _apply_modern_windows_style(app)
     window = PackagerWindow()
     window.show()
+    _apply_windows_backdrop(window, is_dark)
     app.exec()

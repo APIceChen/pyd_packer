@@ -158,8 +158,6 @@ class BuildOptions:
     fastapi_port: int = 8000
     fastapi_reload: bool = False
     fastapi_extra_args: tuple[str, ...] = ()
-    runtime_mode: str = 'none'
-    entry_files: tuple[str, ...] = ()
 
 
 LogCallback = Callable[[str, str], None]
