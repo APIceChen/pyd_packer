@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 
-from PySide6.QtCore import QTimer, Qt
+from PySide6.QtCore import QEvent, QObject, QTimer, Qt
 from PySide6.QtGui import QColor, QFont, QPalette
 from PySide6.QtWidgets import (
     QApplication,
@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QFrame,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -31,6 +32,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QRadioButton,
+    QScrollArea,
     QSizePolicy,
     QSpinBox,
     QSplitter,
@@ -519,6 +521,22 @@ class EntryFileSelectDialog(QDialog):
         self.accept()
 
 
+class PressAnimationFilter(QObject):
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if not isinstance(watched, QWidget):
+            return False
+        if event.type() == QEvent.MouseButtonPress and watched.isEnabled():
+            watched.setProperty('pressedMotion', True)
+            watched.style().unpolish(watched)
+            watched.style().polish(watched)
+        elif event.type() in (QEvent.MouseButtonRelease, QEvent.MouseButtonDblClick, QEvent.Leave):
+            if watched.property('pressedMotion'):
+                watched.setProperty('pressedMotion', False)
+                watched.style().unpolish(watched)
+                watched.style().polish(watched)
+        return False
+
+
 class PackagerWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -536,6 +554,7 @@ class PackagerWindow(QMainWindow):
         self.default_exclude_patterns: list[str] = list(BuildOptions().exclude_patterns)
         self.exclude_patterns: list[str] = list(BuildOptions().exclude_patterns)
         self._build_ui()
+        self._install_motion_effects()
         self._load_interpreters(initial=True)
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._poll_logs)
@@ -552,9 +571,15 @@ class PackagerWindow(QMainWindow):
         root.addWidget(self._build_summary_cards())
 
         splitter = QSplitter(Qt.Horizontal)
-        splitter.addWidget(self._build_left_panel())
+        left_scroll = QScrollArea()
+        left_scroll.setObjectName('SideScrollArea')
+        left_scroll.setWidgetResizable(True)
+        left_scroll.setFrameShape(QFrame.NoFrame)
+        left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        left_scroll.setWidget(self._build_left_panel())
+        splitter.addWidget(left_scroll)
         splitter.addWidget(self._build_right_panel())
-        splitter.setSizes([560, 640])
+        splitter.setSizes([620, 700])
         root.addWidget(splitter, 1)
 
         action_row = QHBoxLayout()
@@ -603,6 +628,12 @@ class PackagerWindow(QMainWindow):
         self.setStatusBar(QStatusBar())
         self.statusBar().showMessage('就绪')
         self._append_log('info', '请选择源路径、输出目录与 Python 解释器后开始打包。')
+
+    def _install_motion_effects(self) -> None:
+        self._press_animation_filter = PressAnimationFilter(self)
+        targets = self.findChildren(QPushButton) + self.findChildren(QComboBox) + self.findChildren(QSpinBox)
+        for widget in targets:
+            widget.installEventFilter(self._press_animation_filter)
 
     def _build_header(self) -> QWidget:
         frame = QFrame()
@@ -668,6 +699,7 @@ class PackagerWindow(QMainWindow):
         basic_layout.setSpacing(8)
 
         mode_row = QHBoxLayout()
+        mode_row.setSpacing(10)
         self.file_mode_radio = QRadioButton('单文件 .py → .pyd')
         self.dir_mode_radio = QRadioButton('文件夹/包 → 批量 .pyd')
         self.file_mode_radio.setChecked(True)
@@ -700,7 +732,7 @@ class PackagerWindow(QMainWindow):
 
         options_group = QGroupBox('构建选项')
         options_layout = QVBoxLayout(options_group)
-        options_layout.setSpacing(6)
+        options_layout.setSpacing(8)
 
         checkbox_row1 = QHBoxLayout()
         checkbox_row1.setSpacing(14)
@@ -712,6 +744,8 @@ class PackagerWindow(QMainWindow):
         self.uv_sync_check.setToolTip('仅在"不携带运行环境"时可用；完整打包会自动同步输出 .venv，配置打包由目标机器 bootstrap.bat 同步。')
         self.uv_sync_check.setEnabled(False)
         self.runtime_mode_combo = QComboBox()
+        self.runtime_mode_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.runtime_mode_combo.setMinimumContentsLength(8)
         self.runtime_mode_combo.addItem('不携带运行环境', 'none')
         self.runtime_mode_combo.addItem('完整打包：Python + .venv + 依赖', 'complete')
         self.runtime_mode_combo.addItem('配置打包：Python + uv + 锁文件', 'config')
@@ -720,6 +754,8 @@ class PackagerWindow(QMainWindow):
         self.runtime_mode_hint_label = QLabel()
         self.runtime_mode_hint_label.setObjectName('HintLabel')
         self.launcher_mode_combo = QComboBox()
+        self.launcher_mode_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.launcher_mode_combo.setMinimumContentsLength(8)
         self.launcher_mode_combo.addItem('普通 Python 脚本', 'script')
         self.launcher_mode_combo.addItem('FastAPI / Uvicorn', 'fastapi')
         self.launcher_mode_combo.currentIndexChanged.connect(self._on_launcher_mode_changed)
@@ -758,57 +794,48 @@ class PackagerWindow(QMainWindow):
         self.parallel_jobs_spin.setValue(0)
         self.parallel_jobs_spin.setSpecialValueText('自动')
         self.parallel_jobs_spin.setToolTip('0 表示自动按模块数和 CPU 核心数选择并行任务数')
-        self.parallel_jobs_spin.setMinimumWidth(82)
-        self.parallel_jobs_spin.setMaximumWidth(82)
+        self.parallel_jobs_spin.setMinimumWidth(104)
+        self.parallel_jobs_spin.setMaximumWidth(120)
 
         self.init_strategy_combo = QComboBox()
+        self.init_strategy_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.init_strategy_combo.setMinimumContentsLength(8)
         self.init_strategy_combo.addItem('保留原 __init__.py', 'preserve')
         self.init_strategy_combo.addItem('生成空 __init__.py', 'empty')
         self.init_strategy_combo.addItem('不复制', 'skip')
         self.init_strategy_combo.setToolTip('控制包标记文件 __init__.py 的处理方式')
         self.output_strategy_combo = QComboBox()
+        self.output_strategy_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.output_strategy_combo.setMinimumContentsLength(8)
         self.output_strategy_combo.addItem('保留并覆盖同名文件', OutputConflictStrategy.KEEP)
         self.output_strategy_combo.addItem('打包前清空输出目录', OutputConflictStrategy.CLEAN)
         self.output_strategy_combo.addItem('输出目录非空则停止', OutputConflictStrategy.FAIL_IF_NOT_EMPTY)
         self.output_strategy_combo.setToolTip('控制输出目录已有内容的处理方式')
+        settings_form = QFormLayout()
+        settings_form.setContentsMargins(0, 4, 0, 2)
+        settings_form.setHorizontalSpacing(10)
+        settings_form.setVerticalSpacing(8)
+        settings_form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        settings_form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        settings_form.addRow('并行', self.parallel_jobs_spin)
+        settings_form.addRow('__init__', self.init_strategy_combo)
+        settings_form.addRow('输出', self.output_strategy_combo)
+        settings_form.addRow('运行', self.runtime_mode_combo)
+        settings_form.addRow('启动', self.launcher_mode_combo)
 
-        settings_row1 = QHBoxLayout()
-        settings_row1.setContentsMargins(0, 2, 0, 2)
-        settings_row1.setSpacing(8)
-        parallel_label = QLabel('并行')
-        parallel_label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-        settings_row1.addWidget(parallel_label)
-        settings_row1.addWidget(self.parallel_jobs_spin)
-        settings_row1.addSpacing(8)
-        init_label = QLabel('__init__')
-        init_label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-        settings_row1.addWidget(init_label)
-        settings_row1.addWidget(self.init_strategy_combo)
-        output_label = QLabel('输出')
-        output_label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-        settings_row1.addWidget(output_label)
-        settings_row1.addWidget(self.output_strategy_combo)
-        runtime_label = QLabel('运行')
-        runtime_label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-        settings_row1.addWidget(runtime_label)
-        self.runtime_mode_combo.setMinimumWidth(150)
-        settings_row1.addWidget(self.runtime_mode_combo, 1)
-
-        settings_row2 = QHBoxLayout()
-        settings_row2.setContentsMargins(0, 2, 0, 2)
-        settings_row2.setSpacing(8)
-        launcher_label = QLabel('启动')
-        launcher_label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-        settings_row2.addWidget(launcher_label)
-        settings_row2.addWidget(self.launcher_mode_combo)
+        action_grid = QGridLayout()
+        action_grid.setContentsMargins(0, 0, 0, 0)
+        action_grid.setHorizontalSpacing(8)
+        action_grid.setVerticalSpacing(8)
+        action_grid.setColumnStretch(0, 1)
+        action_grid.setColumnStretch(1, 1)
         self.fastapi_config_button = QPushButton('FastAPI...')
         self.fastapi_config_button.setEnabled(False)
         self.fastapi_config_button.clicked.connect(self._open_fastapi_config_dialog)
-        settings_row2.addWidget(self.fastapi_config_button)
-        settings_row2.addStretch(1)
+        action_grid.addWidget(self.fastapi_config_button, 0, 0)
         self.exclude_manage_button = QPushButton('排除规则')
         self.exclude_manage_button.clicked.connect(self._open_exclude_dialog)
-        settings_row2.addWidget(self.exclude_manage_button)
+        action_grid.addWidget(self.exclude_manage_button, 0, 1)
 
         self.exclude_summary_label = QLabel()
         self.exclude_summary_label.setObjectName('HintLabel')
@@ -817,14 +844,14 @@ class PackagerWindow(QMainWindow):
         options_layout.addLayout(checkbox_row1)
         options_layout.addLayout(checkbox_row2)
         entry_row = QHBoxLayout()
-        entry_row.setContentsMargins(0, 2, 0, 2)
-        entry_row.setSpacing(6)
+        entry_row.setContentsMargins(0, 4, 0, 2)
+        entry_row.setSpacing(8)
         entry_row.addWidget(QLabel('入口文件:'))
         entry_row.addWidget(self.entry_files_edit, 1)
         entry_row.addWidget(self.entry_select_button)
         options_layout.addLayout(entry_row)
-        options_layout.addLayout(settings_row1)
-        options_layout.addLayout(settings_row2)
+        options_layout.addLayout(settings_form)
+        options_layout.addLayout(action_grid)
         options_layout.addWidget(self.exclude_summary_label)
         options_layout.addWidget(self.runtime_mode_hint_label)
         options_layout.addStretch(1)
@@ -1834,6 +1861,8 @@ def _apply_modern_windows_style(app: QApplication) -> bool:
         QMainWindow {{ background: {surface_solid}; }}
         QFrame#AppSurface {{ background: {surface}; border: 1px solid {border_light}; border-radius: 12px; }}
         QFrame#HeaderCard {{ background: {card}; border: 1px solid {border}; border-radius: 12px; }}
+        QScrollArea#SideScrollArea {{ background: transparent; border: none; }}
+        QScrollArea#SideScrollArea > QWidget > QWidget {{ background: transparent; }}
         QFrame#InfoCard {{ background: {card}; border: 1px solid {border}; border-radius: 10px; }}
         QFrame#InfoCard:hover {{ background: {card_hover}; border-color: {accent}; }}
         QGroupBox {{
@@ -1873,6 +1902,7 @@ def _apply_modern_windows_style(app: QApplication) -> bool:
         QComboBox:disabled::down-arrow {{ color: {disabled_text}; }}
         QLineEdit:hover, QComboBox:hover, QSpinBox:hover {{ border-color: {scrollbar_thumb_hover}; }}
         QLineEdit:focus, QComboBox:focus, QSpinBox:focus {{ border: 1px solid {input_focus}; background: {input_bg}; }}
+        QComboBox[pressedMotion="true"], QSpinBox[pressedMotion="true"] {{ background: {button_pressed}; border-color: {accent}; }}
         QPlainTextEdit {{
             background: {code_bg};
             border: 1px solid {border};
@@ -1926,6 +1956,7 @@ def _apply_modern_windows_style(app: QApplication) -> bool:
             color: {text};
         }}
         QPushButton:hover {{ background: {button_hover}; border-color: {scrollbar_thumb_hover}; }}
+        QPushButton[pressedMotion="true"] {{ padding-top: 7px; padding-bottom: 5px; background: {button_pressed}; border-color: {accent}; }}
         QPushButton:pressed {{ background: {button_pressed}; border-color: {accent}; }}
         QPushButton:disabled {{
             color: {disabled_text};
@@ -1934,6 +1965,7 @@ def _apply_modern_windows_style(app: QApplication) -> bool:
         }}
         QPushButton#PrimaryButton {{ color: #ffffff; background: {accent}; border: 1px solid {accent}; font-weight: 600; padding: 6px 22px; border-radius: 6px; }}
         QPushButton#PrimaryButton:hover {{ background: {accent_hover}; border-color: {accent_hover}; }}
+        QPushButton#PrimaryButton[pressedMotion="true"] {{ padding-top: 7px; padding-bottom: 5px; background: {accent}; border-color: {accent}; }}
         QPushButton#PrimaryButton:pressed {{ background: {accent}; border-color: {accent}; }}
         QPushButton#PrimaryButton:disabled {{ color: rgba(255, 255, 255, 110); background: {disabled_bg}; border-color: {disabled_border}; }}
         QCheckBox, QRadioButton {{ spacing: 6px; font-size: 13px; }}
